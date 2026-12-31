@@ -29,7 +29,9 @@ void picture_free(void *picture);
 /* Out of one player's remote. `which` is a row of sounds.h. Whoever calls it sees
    to it that the last one is over. */
 void sound(int player, int which);
-void speaker_again(int player);            /* switch it off and on */
+/* There are two ways to get it there, 0 and 1. This starts all of them again. */
+void speaker_way(int which);
+const char *speaker_says(int player);      /* how it is doing, for somebody who hears nothing */
 uint32_t now_ms(void);
 void nap(int ms);
 void spawn(void *(*work)(void *), void *with);

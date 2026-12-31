@@ -55,8 +55,13 @@ own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
 - **The article is in Liberation, the menus in Source Sans,** because the reading is
   meant to look like Wikipedia and the rest like WikiRace. In Wikipedia's colours
   only the article turns white; the light theme turns everything.
-- **One sound at a time.** Started over another, the library sets its timer twice, and
-  the remote went quiet for the rest of the evening. They queue instead.
+- **Sound goes past the library.** libogc puts every packet to a remote in a line
+  that moves on when the remote confirms one, and a piece of sound isn't confirmed:
+  half a click, and nothing ever again (its own commit from 2009 says playback
+  doesn't work). `main.c` writes the pieces to the link itself, on its own timer, and
+  turns sniff mode on, without which an older remote takes 100 pieces a second and
+  not the 150 that 6000 Hz needs. A second way at 4000 Hz needs no sniff mode. Which
+  one is in Settings, with how many pieces were sent. One sound at a time: they queue.
 - **A golden link is told, not only drawn.** Finding it takes longer than the page, so
   whoever got there first never saw it. `wii_state` says so when it is known.
 - **Televisions hide different amounts of the picture,** and one guess at it put

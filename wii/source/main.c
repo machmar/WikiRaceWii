@@ -15,6 +15,8 @@
 #include <ogc/conf.h>
 #include <ogc/lwp_watchdog.h>
 #include <wiiuse/wpad.h>
+#include <wiiuse/wiiuse.h>
+#include <ogc/irq.h>
 #include "art_bin.h"
 #include "font.h"
 #include "font_bin.h"
@@ -313,39 +315,145 @@ static void saved(const char *name, char *line, int room) {
 
 /* ---- the speaker in a remote ---- */
 
+/* libogc's own way of playing sound has never worked. Whatever is sent to a remote
+   waits in line until the one before it has been confirmed, and a piece of sound
+   isn't something a remote confirms: the first piece plays, half a click, and the
+   line stands still for good, for everything else as well. So the pieces go past
+   the line here, straight to the remote, on a clock of our own.
+
+   There are two ways. The first is what Nintendo's games do: 150 pieces a second,
+   which an older remote can only keep up with when its link is put in sniff mode.
+   The second needs nothing of the kind, and sounds duller. */
+static const struct { int rate, pieces; } WAYS[2] = {{6000, 150}, {4000, 100}};
+static int way;
+
 #define SOUND_COUNT (int)(sizeof SOUNDS / sizeof *SOUNDS)
-static u8 *packed_sounds[SOUND_COUNT];
+#define PIECE 20                           /* bytes, of two samples each */
+static struct { u8 *data; int length; } packed_sounds[2][SOUND_COUNT];
+
+typedef struct {
+	struct wiimote_t *remote;
+	syswd_t clock;
+	const u8 *data;
+	volatile int left;
+	int sent, refused, sniffs;
+} Speaker;
+static Speaker speakers[4];
+#define CONNECTED(remote) ((remote)->state & 0x0010)     /* the library's own WIIMOTE_STATE_CONNECTED */
+static u32 ask_again[4];
+
+int wiiuse_io_write(struct wiimote_t *remote, u8 *data, int length);
+s8 hci_sniff_mode(struct bd_addr *address, u16 longest, u16 shortest, u16 attempt, u16 timeout);
+
+static void feed(syswd_t clock, void *with) {
+	Speaker *s = with;
+	if (s->left <= 0 || !s->remote || !CONNECTED(s->remote)) {
+		s->left = 0;
+		SYS_CancelAlarm(clock);
+		return;
+	}
+	u8 piece[2 + PIECE] = {0x18, PIECE << 3};
+	memcpy(piece + 2, s->data, PIECE);
+	s->data += PIECE; s->left -= PIECE;
+	if (wiiuse_io_write(s->remote, piece, sizeof piece) < 0) s->refused++; else s->sent++;
+}
+
+/* The linker sends the library's calls to these two through here (see the
+   Makefile): the first is how to come by the remote behind a number, the second
+   how to say how fast the sound will come. */
+void __real_wiiuse_set_speaker(struct wiimote_t *remote, int on);
+void __wrap_wiiuse_set_speaker(struct wiimote_t *remote, int on) {
+	if (remote && remote->unid >= 0 && remote->unid < 4) speakers[remote->unid].remote = remote;
+	__real_wiiuse_set_speaker(remote, on);
+}
+
+int __real_wiiuse_write_data(struct wiimote_t *remote, unsigned address, u8 *data, u8 length, void *then);
+int __wrap_wiiuse_write_data(struct wiimote_t *remote, unsigned address, u8 *data, u8 length, void *then) {
+	u8 settings[7];
+	if (address == 0x04a20001 && length == 7) {
+		int divided = 12000000 / WAYS[way].rate;
+		memcpy(settings, data, 7);
+		settings[2] = divided & 255; settings[3] = divided >> 8;
+		data = settings;
+	}
+	return __real_wiiuse_write_data(remote, address, data, length, then);
+}
 
 /* Two samples to a byte, which is the only way it all gets there in time. */
 static void pack_sounds(void) {
-	for (int i = 0; i < SOUND_COUNT; i++) {
+	for (int w = 0; w < 2; w++) for (int i = 0; i < SOUND_COUNT; i++) {
+		const s16 *from = (const s16 *)sounds_bin + SOUNDS[i].at;
+		int n = SOUNDS[i].length * WAYS[w].rate / WAYS[0].rate, room = (n / (PIECE * 2) + 1) * PIECE * 2;
+		s16 *samples = calloc(room, sizeof(s16));
+		u8 *data = malloc(room / 2);
+		if (!samples || !data) { free(samples); free(data); continue; }
+		for (int k = 0; k < n; k++) {
+			/* Between the two samples it falls between. */
+			float at = (float)k * WAYS[0].rate / WAYS[w].rate;
+			int a = at, b = a + 1 < SOUNDS[i].length ? a + 1 : a;
+			samples[k] = from[a] + (from[b] - from[a]) * (at - a);
+		}
 		WPADEncStatus status = {0};
-		s16 *samples = memalign(32, SOUNDS[i].length * 2);
-		packed_sounds[i] = memalign(32, SOUNDS[i].length / 2 + 32);
-		if (!samples || !packed_sounds[i]) { free(samples); continue; }
-		memcpy(samples, sounds_bin + SOUNDS[i].at * 2, SOUNDS[i].length * 2);
-		WPAD_EncodeData(&status, WPAD_ENC_FIRST, samples, SOUNDS[i].length, packed_sounds[i]);
+		WPAD_EncodeData(&status, WPAD_ENC_FIRST, samples, room, data);
+		packed_sounds[w][i].data = data;
+		packed_sounds[w][i].length = room / 2;
 		free(samples);
 	}
+	for (int i = 0; i < 4; i++) SYS_CreateAlarm(&speakers[i].clock);
 }
 
+static int speaking(int player) { return speakers[player].remote && WPAD_IsSpeakerEnabled(player) == WPAD_ERR_NONE; }
+
 void sound(int player, int which) {
-	if (packed_sounds[which] && WPAD_IsSpeakerEnabled(player) == WPAD_ERR_NONE)
-		WPAD_SendStreamData(player, packed_sounds[which], SOUNDS[which].length / 2);
+	Speaker *s = &speakers[player];
+	if (!speaking(player) || !packed_sounds[way][which].data) return;
+	struct timespec every = {0, 1000000000 / WAYS[way].pieces};
+	SYS_CancelAlarm(s->clock);
+	u32 level = IRQ_Disable();
+	s->data = packed_sounds[way][which].data;
+	s->left = packed_sounds[way][which].length;
+	IRQ_Restore(level);
+	SYS_SetPeriodicAlarm(s->clock, &every, &every, feed, s);
 }
 
 /* It is off until asked for, and a remote that has just connected isn't ready to
    be asked. */
-static u32 ask_again[4];
 static void speaker_on(int player) {
-	if (WPAD_IsSpeakerEnabled(player) == WPAD_ERR_NONE || now_ms() < ask_again[player]) return;
-	WPAD_ControlSpeaker(player, 1);
-	ask_again[player] = now_ms() + 1500;
+	Speaker *s = &speakers[player];
+	if (now_ms() < ask_again[player]) return;
+	if (!speaking(player)) {
+		s->sniffs = 0;
+		WPAD_ControlSpeaker(player, 1);
+		ask_again[player] = now_ms() + 1500;
+	} else if (!way && !s->sniffs) {
+		/* Every 5 ms, in steps of 0.625: the numbers are the ones the games use. */
+		u32 level = IRQ_Disable();
+		s->sniffs = hci_sniff_mode((struct bd_addr *)&s->remote->bdaddr, 8, 8, 1, 0) == 0 ? 1 : -1;
+		IRQ_Restore(level);
+	}
 }
 
-void speaker_again(int player) {
+void speaker_off(int player) {
+	SYS_CancelAlarm(speakers[player].clock);
+	speakers[player].left = 0;
 	WPAD_ControlSpeaker(player, 0);
-	ask_again[player] = now_ms() + 400;
+}
+
+void speaker_way(int which) {
+	way = which & 1;
+	for (int i = 0; i < 4; i++) {
+		speaker_off(i);
+		ask_again[i] = now_ms() + 500;
+	}
+}
+
+const char *speaker_says(int player) {
+	static char line[120];
+	const Speaker *s = &speakers[player];
+	if (!s->remote) return "No remote to talk to yet";
+	snprintf(line, sizeof line, "Speaker %s, %d sent, %d refused%s", speaking(player) ? "on" : "off", s->sent, s->refused,
+		way ? "" : s->sniffs > 0 ? ", fast link" : ", slow link");
+	return line;
 }
 
 int main(void) {
@@ -392,6 +500,6 @@ int main(void) {
 		which ^= 1;
 		if (quit) break;
 	}
-	for (int i = 0; i < 4; i++) WPAD_ControlSpeaker(i, 0);
+	for (int i = 0; i < 4; i++) speaker_off(i);
 	return 0;
 }

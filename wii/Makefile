@@ -28,7 +28,8 @@ INCLUDES	:=
 CFLAGS	= -g -O2 -Wall -Wextra $(MACHDEP) $(INCLUDE)
 CXXFLAGS	=	$(CFLAGS)
 
-LDFLAGS	=	-g $(MACHDEP) -Wl,-Map,$(notdir $@).map
+# Two of the library's calls go through main.c, which says why.
+LDFLAGS	=	-g $(MACHDEP) -Wl,--wrap=wiiuse_set_speaker,--wrap=wiiuse_write_data -Wl,-Map,$(notdir $@).map
 
 #---------------------------------------------------------------------------------
 # any extra libraries we wish to link with the project

@@ -125,7 +125,7 @@ typedef struct {
 	View m;
 	char asked[600], queued[600];          /* what the menu shows, and what to ask when it can be */
 	int queued_from, job_from, job_turn;
-	uint32_t opened, refresh_at;
+	uint32_t opened, refresh_at, said_sum;
 	char aim[600];                         /* a tomato in the hand */
 } Player;
 
@@ -135,7 +135,7 @@ static uint32_t poll_at, quit_until;
 static int W, H, reached, tried;
 static int seated;                         /* how many are playing on this Wii */
 static float edge_x, edge_y;               /* how much of the picture the television hides */
-static int pictures = 1, sounds = 1;
+static int pictures = 1, sounds = 1, speaker;    /* speaker: which way of the two */
 
 enum { MENU, ADDRESS, SIZE, CONTROLS, PLAYERS, GAME };
 static int screen;
@@ -358,8 +358,14 @@ static void menu_ours(Player *p) {
 			"<h3>Colours</h3><tile k=\"button\" t=\"Dark\" icon=\"palette\" on=\"%d\" rel=\"*theme 0\"><tile k=\"button\" t=\"Light\" icon=\"palette\" on=\"%d\" rel=\"*theme 1\">"
 			"<tile k=\"button\" t=\"Wikipedia\" icon=\"palette\" on=\"%d\" rel=\"*theme 2\"><h3>For everybody on this Wii</h3>"
 			"<tile k=\"toggle\" t=\"Sounds\" s=\"Out of your remotes\" icon=\"%s\" on=\"%d\" rel=\"*sounds\"><tile k=\"toggle\" t=\"Pictures\" s=\"From the next page on\" icon=\"picture\" on=\"%d\" rel=\"*pictures\">"
-			"<tile k=\"button\" t=\"Can't hear anything?\" icon=\"sound\" rel=\"*speaker\">",
-			p->theme == 0, p->theme == 1, p->theme == 2, sounds ? "sound" : "silent", sounds, pictures);
+			"<tile k=\"button\" t=\"Play a sound\" icon=\"play\" tone=\"main\" rel=\"*hear\"><tile k=\"button\" t=\"Try the other way\" icon=\"random\" rel=\"*speaker\">"
+			"<tile k=\"row\" t=\"Way %d of 2\" s=\"%s\" icon=\"info\">",
+			p->theme == 0, p->theme == 1, p->theme == 2, sounds ? "sound" : "silent", sounds, pictures, speaker + 1, speaker_says(p->number));
+	/* Only when it says something new, or what is pointed at would twitch. */
+	uint32_t sum = p->menu_turn;
+	for (const char *s = html; *s; s++) sum = sum * 31 + (unsigned char)*s;
+	if (sum == p->said_sum && p->m.page) return;
+	p->said_sum = sum;
 	menu_page(p, strdup(html));
 }
 
@@ -438,6 +444,8 @@ static void menu_answered(Player *p) {
 
 /* Asks again for what changes by itself while it is being looked at. */
 static void keep_menu(Player *p) {
+	/* So that the numbers under Play a sound go up as it plays. */
+	if (p->menu == SETTINGS && !later(p->refresh_at)) { p->refresh_at = now_ms() + 300; menu_ours(p); }
 	const char *what = p->menu == WHO ? "what=who" : p->menu == THIS_RACE ? "what=race" : p->menu == CARDS ? "what=cards" :
 		p->menu == COVER ? "what=cover" : NULL;
 	if (*p->queued && idle(&p->menu_job)) {
@@ -453,8 +461,8 @@ static void keep_menu(Player *p) {
 }
 
 static void save_options(void) {
-	char line[20];
-	snprintf(line, sizeof line, "%d %d", pictures, sounds);
+	char line[30];
+	snprintf(line, sizeof line, "%d %d %d", pictures, sounds, speaker);
 	save("options.txt", line);
 }
 
@@ -486,7 +494,16 @@ static void follow(Player *p, const char *to, int menu) {
 	else if (!strcmp(to, "*yes")) { shut(p, 1); play(p, "quit"); if (idle(&p->job)) leave(p, "quit"); }
 	else if (!strcmp(to, "*no")) shut(p, 0);
 	else if (!strcmp(to, "*names")) open_menu(p, NAMES);
-	else if (!strcmp(to, "*speaker")) { sounds = 1; speaker_again(p->number); p->queued_n = 0; p->loud_until = now_ms() + 1200; play(p, "win"); save_options(); menu_ours(p); }
+	else if (!strcmp(to, "*hear")) { sounds = 1; p->queued_n = 0; play(p, "win"); }
+	else if (!strcmp(to, "*speaker")) {
+		sounds = 1; speaker = !speaker;
+		speaker_way(speaker);
+		save_options();
+		/* It takes a moment to come on again. */
+		p->queued_n = 0; p->loud_until = now_ms() + 2500;
+		play(p, "win");
+		menu_ours(p);
+	}
 	else if (!strncmp(to, "*keys", 5)) {
 		play(p, "open");
 		shut(p, 1);
@@ -839,34 +856,49 @@ static void slab(const float b[4], float lift, int tone, int on) {
 
 #define MOST 10
 /* Chosen by pointing or with the arrows, which go to the nearest box that way.
-   The one A was pressed on, or -1. Anybody's remote will do. */
+   The one A was pressed on, or -1. Anybody's remote will do, and each presses what
+   it is pointing at itself: `on` is only where the arrows are, or whoever pointed
+   last, and somebody else moving about must not turn one player's A into another's. */
 static int choose(const Pad pads[4], int *on, int n, float (*at)[4], float *lift) {
-	unsigned hit = 0;
 	static float was_x[4], was_y[4];
-	for (int i = 0; i < 4; i++) hit |= pads[i].pressed;
-	int dx = !!(hit & B_RIGHT) - !!(hit & B_LEFT), dy = !!(hit & B_DOWN) - !!(hit & B_UP), was = *on;
-	if (dx || dy) {
-		float best = 1e9f, x = at[was][0] + at[was][2] / 2, y = at[was][1] + at[was][3] / 2;
-		for (int k = 0; k < n; k++) {
-			float ax = at[k][0] + at[k][2] / 2 - x, ay = at[k][1] + at[k][3] / 2 - y;
-			float along = dx ? ax * dx : ay * dy, off = fabsf(dx ? ay : ax);
-			if (k != was && along > 4 && along + off * 2 < best) { best = along + off * 2; *on = k; }
-		}
-	}
+	static int by_arrows[4];
+	int press = -1, was = *on, mover = 0, lit[MOST] = {0};
 	for (int i = 0; i < 4; i++) {
+		const Pad *p = &pads[i];
+		int dx = !!(p->pressed & B_RIGHT) - !!(p->pressed & B_LEFT), dy = !!(p->pressed & B_DOWN) - !!(p->pressed & B_UP), under = -1;
+		if (dx || dy) {
+			float best = 1e9f, x = at[*on][0] + at[*on][2] / 2, y = at[*on][1] + at[*on][3] / 2;
+			int from = *on;
+			for (int k = 0; k < n; k++) {
+				float ax = at[k][0] + at[k][2] / 2 - x, ay = at[k][1] + at[k][3] / 2 - y;
+				float along = dx ? ax * dx : ay * dy, off = fabsf(dx ? ay : ax);
+				if (k != from && along > 4 && along + off * 2 < best) { best = along + off * 2; *on = k; mover = i; }
+			}
+			by_arrows[i] = 1;
+		}
 		/* A pointer lying still doesn't take the choice back from the arrows. */
-		float mx = pads[i].x - was_x[i], my = pads[i].y - was_y[i];
-		int moved = pads[i].aims && mx * mx + my * my > 1;
-		was_x[i] = pads[i].x; was_y[i] = pads[i].y;
-		for (int k = 0; moved && k < n; k++) {
+		float mx = p->x - was_x[i], my = p->y - was_y[i];
+		int moved = p->aims && mx * mx + my * my > 1;
+		was_x[i] = p->x; was_y[i] = p->y;
+		if (moved) by_arrows[i] = 0;
+		for (int k = 0; p->aims && k < n; k++) {
 			const float *b = at[k];
-			if (pads[i].x >= b[0] && pads[i].x < b[0] + b[2] && pads[i].y >= b[1] && pads[i].y < b[1] + b[3]) *on = k;
+			if (p->x >= b[0] && p->x < b[0] + b[2] && p->y >= b[1] && p->y < b[1] + b[3]) under = k;
+		}
+		if (moved && under >= 0 && under != *on) { *on = under; mover = i; }
+		int arrows = by_arrows[i] || !p->aims;
+		if (!arrows && under >= 0) lit[under] = 1;
+		if (p->pressed & B_A && press < 0) {
+			press = arrows ? *on : under;
+			if (press >= 0) play(&players[i], "yes");
 		}
 	}
-	if (*on != was) play(&players[0], "click");
-	for (int k = 0; k < n; k++) lift[k] += ((k == *on) - lift[k]) * 0.28f;
-	if (hit & B_A) play(&players[0], "yes");
-	return hit & B_A ? *on : -1;
+	if (*on != was) play(&players[mover], "click");
+	/* What every pointer is on lights up, and where the arrows are if nobody points. */
+	int any = 0;
+	for (int k = 0; k < n; k++) any |= lit[k];
+	for (int k = 0; k < n; k++) lift[k] += ((lit[k] || (k == *on && !any)) - lift[k]) * 0.28f;
+	return press;
 }
 
 static void title(const char *s, const char *under) {
@@ -930,7 +962,7 @@ static int menu_frame(const Pad pads[4]) {
 	}
 	if (go == 0 && reached) screen = PLAYERS;
 	if (go == 1) { pictures = !pictures; save_options(); }
-	if (go == 2) { sounds = !sounds; save_options(); if (sounds) for (int i = 0; i < 4; i++) speaker_again(i); }
+	if (go == 2) { sounds = !sounds; save_options(); }
 	if (go == 3) screen = CONTROLS;
 	if (go == 4) set_up();
 	if (go == 5) screen = SIZE;
@@ -1481,7 +1513,8 @@ static void game_screen(const Pad pads[4]) {
 void game_init(const Saved *saved, int width, int height) {
 	W = width; H = height;
 	srand(now_ms());
-	sscanf(saved->options, "%d %d", &pictures, &sounds);
+	sscanf(saved->options, "%d %d %d", &pictures, &sounds, &speaker);
+	speaker_way(speaker &= 1);
 	const char *name = saved->names;
 	for (int i = 0; i < 4; i++) {
 		Player *p = &players[i];

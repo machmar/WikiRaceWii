@@ -193,6 +193,18 @@ def races():
     app.until("it finds the server and says which", lambda top, p: top[0] == "1" and top[2] == "127.0.0.1:%d" % PORT)
     check("it opens on the menu", app.say()[0][1] == "menu")
     app.shot("menu")
+    # One points at Controls and won't keep still while the other presses Pictures.
+    app.do("aim 1 243 285")
+    app.do("aim 0 611 285")
+    app.do("aim 0 614 287")
+    app.press(1, A)
+    top = app.say()[0]
+    check("everybody presses what they point at themselves", (top[1], top[3]) == ("menu", "options.txt 0 1 0"), top)
+    app.do("aim 1 250 285")
+    app.press(1, A)
+    app.press(0, RIGHT)
+    app.press(0, LEFT)
+    check("and the arrows still work for one who points at something else", app.say()[0][3] == "options.txt 1 1 0")
     app.menu(CONTROLS)
     app.shot("controls")
     check("Controls opens", app.say()[0][1] == "controls")
@@ -290,6 +302,13 @@ def races():
     app.do("run 60")
     players = app.say()[1]
     check("bigger text and other colours", float(players[0]["size"]) > size and players[0]["theme"] == "1" and players[1]["theme"] == "0", players[0])
+    app.say()
+    app.click(0, "*hear")
+    app.do("run 60")
+    check("a sound can be tried", "0win" in app.say()[0][-1])
+    app.click(0, "*speaker")
+    app.until("and so can the other way of getting it there", shows(0, SETTINGS, "Way 2 of 2", "7 sent"))
+    app.do("run 2800")         # quiet while the speaker comes on again
     app.click(0, "*size -")
     app.press(0, B)
     top, players = app.say()

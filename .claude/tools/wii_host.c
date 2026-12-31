@@ -94,7 +94,8 @@ void picture_draw(void *p, float x, float y, float w, float h, int over) {
 }
 void picture_free(void *p) { free(p); }
 
-void speaker_again(int player) { (void)player; }
+void speaker_way(int which) { (void)which; }
+const char *speaker_says(int player) { (void)player; return "Speaker on, 7 sent, 0 refused"; }
 void sound(int player, int which) {
 	int n = strlen(heard);
 	snprintf(heard + n, sizeof heard - n, "%d%s ", player, SOUNDS[which].name);
