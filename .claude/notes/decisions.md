@@ -27,15 +27,22 @@ seconds while each run took 2ms, so the time went inside the browser and no
 trimming of the page could get it back. Pointers moved less than once a second
 and short presses were missed.
 
-So `wii/` is an app in C, drawn with the graphics chip. It starts as a test of
-pointers and reading: four panes and one article it carries with it.
+So `wii/` is an app in C, drawn with the graphics chip. It lives in a repo of its
+own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
 
-- **The server still fetches the articles** (`/api/article`), so the app needs
-  neither encryption nor an HTML parser worth the name.
+- **The server fetches the articles and keeps the routes.** One question,
+  `/api/wii/go`, moves a player and brings the page, and the answer is lines and
+  tabs. So the app needs no encryption, no JSON and no rules, and after a lost
+  answer it only has to ask where it is.
+- **Nothing waits on the network but a thread of its own.** Each player has one,
+  and it lays the page out too, so no pointer stops while another player loads.
+- **Players are guests.** "Wii 1" is whoever holds that remote tonight, and a
+  name is a player here, so counting it would invent one.
+- **Left out:** Scavenger, Rabbit, the reveal vote, a contents list, pictures and
+  formulas. Wii players still count in the reveal vote and can't cast one, so it
+  can't pass while one of them is racing.
 - **Drawing is apart from the machine** (`ui.c` against `main.c`), so a frame
   can be looked at on a computer.
-- **`wii.html` and `/wii` are still in the tree** and go once the app plays a
-  whole race.
 
 ## Rules travel with the race
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Makes what the Wii app carries with it: the letters as one picture, and an
-article to read. Run it again after changing either; the results are checked in,
+"""Makes what the Wii app carries with it: the letters as one picture, and its
+icon. Run it again after changing them; the results are checked in,
 so building the app needs neither this nor Pillow.
 
     python wii/make_data.py [path to a .ttf]
@@ -11,9 +11,6 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, ".."))
-import wikirace  # noqa: E402
-
 FONT = sys.argv[1] if len(sys.argv) > 1 else r"C:\Windows\Fonts\SourceSansPro-Regular.ttf"
 SIZE, EM = 512, 24
 CHARS = [*range(0x20, 0x7F), *range(0xA0, 0x180), *range(0x391, 0x3CA),
@@ -53,10 +50,6 @@ for by in range(0, SIZE, 4):
         out += bytes(px[bx + i, by + j] for j in range(4) for i in range(8))
 with open(os.path.join(HERE, "data", "font.bin"), "wb") as f:
     f.write(out)
-
-title, parts = wikirace.wii_article("Moon", "en", False, False)
-with open(os.path.join(HERE, "data", "article.bin"), "wb") as f:
-    f.write(("<h1>%s</h1>%s" % (title, "".join(parts))).encode("utf-8") + b"\0")
 
 icon = Image.new("RGB", (128, 48), "#0d1117")
 ImageDraw.Draw(icon).text((64, 24), "WikiRace", font=ImageFont.truetype(FONT, 28), fill="#58a6ff", anchor="mm")

@@ -8,7 +8,7 @@
 services:
   wikirace:
     container_name: wikirace
-    image: ghcr.io/machmar/wikirace:latest
+    image: ghcr.io/machmar/wikiracewii:latest
 
     restart: unless-stopped
 

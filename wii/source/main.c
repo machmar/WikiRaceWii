@@ -1,18 +1,22 @@
 /* WikiRace on a Wii: the screen and the remotes. What is drawn is in ui.c. */
 #include <malloc.h>
+#include <fat.h>
+#include <gccore.h>
 #include <math.h>
+#include <network.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <gccore.h>
+#include <unistd.h>
 #include <ogc/conf.h>
 #include <ogc/lwp_watchdog.h>
 #include <wiiuse/wpad.h>
-#include "article_bin.h"
 #include "font.h"
 #include "font_bin.h"
 #include "ui.h"
 
 #define FIFO (256 * 1024)
+#define SERVER_FILE "sd:/apps/wikirace/server.txt"
 
 static GXRModeObj *mode;
 static void *buffers[2];
@@ -56,6 +60,9 @@ static void video(void) {
 	Mtx still;
 	VIDEO_Init();
 	mode = VIDEO_GetPreferredMode(NULL);
+	/* The usual picture leaves black bars at the sides. */
+	mode->viWidth = 704;
+	mode->viXOrigin = (VI_MAX_WIDTH_NTSC - mode->viWidth) / 2;
 	buffers[0] = MEM_K0_TO_K1(SYS_AllocateFramebuffer(mode));
 	buffers[1] = MEM_K0_TO_K1(SYS_AllocateFramebuffer(mode));
 	VIDEO_ClearFrameBuffer(mode, buffers[0], COLOR_BLACK);
@@ -123,30 +130,74 @@ static void video(void) {
 static unsigned buttons(u32 b) {
 	return (b & WPAD_BUTTON_A ? B_A : 0) | (b & WPAD_BUTTON_UP ? B_UP : 0) | (b & WPAD_BUTTON_DOWN ? B_DOWN : 0) |
 		(b & WPAD_BUTTON_LEFT ? B_LEFT : 0) | (b & WPAD_BUTTON_RIGHT ? B_RIGHT : 0) |
-		(b & WPAD_BUTTON_PLUS ? B_PLUS : 0) | (b & WPAD_BUTTON_MINUS ? B_MINUS : 0);
+		(b & WPAD_BUTTON_PLUS ? B_PLUS : 0) | (b & WPAD_BUTTON_MINUS ? B_MINUS : 0) |
+		(b & WPAD_BUTTON_B ? B_B : 0) | (b & WPAD_BUTTON_1 ? B_1 : 0) | (b & WPAD_BUTTON_2 ? B_2 : 0) |
+		(b & WPAD_BUTTON_HOME ? B_HOME : 0);
+}
+
+/* ---- what ui.h asks of a machine ---- */
+
+static volatile int network;
+
+int online(void) { return network; }
+uint32_t now_ms(void) { return ticks_to_millisecs(gettime()); }
+void nap(int ms) { usleep(ms * 1000); }
+
+void spawn(void *(*work)(void *), void *with) {
+	lwp_t thread;
+	/* Below the drawing, which is at 64: a page that is slow to lay out must
+	   not hold up anybody's pointer. */
+	LWP_CreateThread(&thread, work, with, NULL, 64 * 1024, 40);
+}
+
+static void *connect_wii(void *unused) {
+	char ip[16], mask[16], gate[16];
+	network = if_config(ip, mask, gate, true, 20) >= 0 ? 1 : -1;
+	return unused;
+}
+
+/* The card may be missing, when the app came over the network. Then the address
+   is only remembered until it is switched off. */
+void save_server(const char *line) {
+	FILE *f = fopen(SERVER_FILE, "w");
+	if (!f) return;
+	fprintf(f, "%s\n", line);
+	fclose(f);
 }
 
 int main(void) {
-	int which = 1, frames = 0, fps = 0, worst = 0, slowest = 0;
+	int which = 1;
+	char server[128] = "", console[24];
+	u8 mac[6] = {0};
 	video();
 	WPAD_Init();
 	WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
 	WPAD_SetVRes(WPAD_CHAN_ALL, width, height);
-	ui_init((const char *)article_bin, width, height);
+	if (fatInitDefault()) {
+		FILE *f = fopen(SERVER_FILE, "r");
+		if (f) {
+			if (!fgets(server, sizeof server, f)) *server = 0;
+			fclose(f);
+		}
+	}
+	/* Something that stays the same, so that a Wii switched off in the middle of
+	   a race comes back to the same players. */
+	net_get_mac_address(mac);
+	snprintf(console, sizeof console, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	spawn(connect_wii, NULL);
+	game_init(server, console, width, height);
 
-	u64 last = gettime(), second = last;
 	while (SYS_MainLoop()) {
 		Pad pads[4] = {{0}};
 		WPAD_ScanPads();
 		for (int i = 0; i < 4; i++) {
 			u32 kind;
 			ir_t ir;
-			if (WPAD_ButtonsDown(i) & WPAD_BUTTON_HOME) exit(0);
 			if (WPAD_Probe(i, &kind) != WPAD_ERR_NONE) continue;
 			WPAD_IR(i, &ir);
 			pads[i] = (Pad){1, ir.valid, ir.x, ir.y, buttons(WPAD_ButtonsHeld(i)), buttons(WPAD_ButtonsDown(i))};
 		}
-		ui_frame(pads, fps, worst);
+		int quit = game_frame(pads);
 		GX_DrawDone();
 		clip(0, 0, width, height);
 		GX_CopyDisp(buffers[which], GX_TRUE);
@@ -155,16 +206,7 @@ int main(void) {
 		VIDEO_Flush();
 		VIDEO_WaitVSync();
 		which ^= 1;
-
-		u64 t = gettime();
-		int ms = ticks_to_millisecs(t - last);
-		last = t;
-		frames++;
-		if (ms > slowest) slowest = ms;
-		if (ticks_to_millisecs(t - second) >= 1000) {
-			fps = frames; worst = slowest;
-			frames = slowest = 0; second = t;
-		}
+		if (quit) break;
 	}
 	return 0;
 }

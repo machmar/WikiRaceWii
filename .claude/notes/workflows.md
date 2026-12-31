@@ -206,9 +206,15 @@ checkout, in Git Bash:
 
     MSYS_NO_PATHCONV=1 wsl -d devkitpro -u root -- sh /mnt/d/<checkout>/wii/build.sh
 
-- `wii/make_data.py` makes the letters and the article it carries. It needs
-  Pillow, and only running again when one of them changes.
-- `.claude/tools/wii_host.c` draws a frame on a computer; its first lines say how.
+- `wii/make_data.py` makes the letters and the icon. It needs Pillow, and only
+  running again when one of them changes.
+- `test_wii_app.py` plays races with the app's own code on a computer, against a
+  real server with Wikipedia made up, and checks its memory use as it goes. Run it
+  with `python3` in the same environment. `test_wii.py` covers the server's half
+  and runs anywhere.
+- `wii_host.c` is the pretend Wii under it. `main.c` is the one file it leaves out,
+  so the graphics chip, the real remotes, the SD card and the Wii's own network
+  code are only ever tried on a Wii.
 - A name that a system header has taken fails at linking, not compiling: `quad`
   is a macro there.
 - With the Homebrew Channel open, `WIILOAD=tcp:<the Wii> wiiload boot.dol` sends

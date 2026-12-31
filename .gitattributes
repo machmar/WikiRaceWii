@@ -1,0 +1,3 @@
+# Read inside Linux, where a carriage return at the end of a line breaks them.
+wii/build.sh text eol=lf
+wii/Makefile text eol=lf

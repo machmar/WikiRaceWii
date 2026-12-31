@@ -2385,7 +2385,8 @@ def make_handler(state, net, hub):
                 else:
                     note = "Still to visit: " + ", ".join(said["missing"]) if said.get("missing") else \
                         "Out of order: " + ", ".join(said["wrong"]) if said.get("wrong") else said["error"]
-            return self.wii_line(word, note, clicks, len(route), self.wii_goal(race, route)) + self.wii_line(title) + text
+            return self.wii_line(word, note, clicks, len(route), self.wii_goal(race, route)) + self.wii_line(title) + \
+                "<h1>%s</h1>" % html.escape(title) + text
 
         def do_OPTIONS(self):
             # Preflight for cross-origin POSTs from a Pages-hosted front-end.

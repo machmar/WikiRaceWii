@@ -264,3 +264,17 @@ fight the first. The steps table under them is the page's own
 "Play this again", on a race's page, opens race setup filled in with them. A
 lost race keeps only its target. The lobby has no rematch of its own: the way
 back to a finished race is its row in Earlier races.
+
+## The Wii app, `wii/`
+
+| Thing | Where |
+|---|---|
+| Players, the race, what each is looking at | `wii/source/game.c` |
+| A page out of its HTML, broken into lines and drawn | `wii/source/ui.c` |
+| One question to the server and its answer | `wii/source/net.c` |
+| The graphics chip, remotes, SD card and network | `wii/source/main.c` |
+| The server's half: a page as text, the race in lines, a move | `class WiiText`, `def wii_state`, `def wii_go` in `wikirace.py` |
+
+The app asks `/api/wii` once a second how things stand and starts, resumes or
+ends each player's race from the answer (`stands`). A click is one `Job`, done
+by that player's thread and taken up by the next frame (`answered`).

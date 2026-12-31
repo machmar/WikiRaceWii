@@ -1,10 +1,14 @@
-# WikiRace
+# WikiRaceWii
+
+WikiRace with an app for the Wii. Fixes to the game itself belong in WikiRace
+(`upstream`); this repo is committed to straight on `main`.
 
 A LAN party game: everyone races through Wikipedia from one article to another.
 Two files do all the work, and there is no build step.
 
 - `wikirace.py` — the server. Python standard library only: HTTP, SSE, a UDP
   gossip protocol between copies of the game, and SQLite for history.
+- `wii/` — an app for the Wii, in C. See architecture.md.
 - `ui.html` — the whole browser app in one file. No framework, no bundler; open
   it and it runs.
 

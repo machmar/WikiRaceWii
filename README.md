@@ -1,3 +1,36 @@
+# WikiRaceWii
+
+[WikiRace](https://github.com/machmar/WikiRace) with an app for the Wii: up to
+four Wii Remotes in split screen, in the same race as everybody on phones and
+computers.
+
+**The server:** run this repo in place of WikiRace. It is the same game and keeps
+the same history, plus the part the Wii talks to. On a NAS, that is the image
+`ghcr.io/machmar/wikiracewii:latest`.
+
+**The Wii:** build `wii/boot.dol` ([how](.claude/notes/workflows.md#building-the-wii-app)),
+put it on the SD card as `apps/wikirace/boot.dol` with the two files from
+`wii/hbc`, and start it from the Homebrew Channel. The first start asks for the
+server's address, and 2 changes it later. It is kept in
+`apps/wikirace/server.txt` as `address:port`, with the join code after a space if
+the server has one. The top of the screen says which server you are on, and its
+name if you gave it one with `WIKIRACE_ROOM`.
+
+| Button | |
+|---|---|
+| A | join, follow a link |
+| B | back a page |
+| Up, Down | scroll |
+| Left, Right | jump a screenful |
+| + and - | size of the text |
+| 1, twice | give up |
+| HOME | leave |
+
+Wii players are guests, so their races stay out of the standings. Scavenger and
+Rabbit need a phone or a computer. The rest of this page is WikiRace's own.
+
+---
+
 <h1 align="center">🏁 WikiRace</h1>
 
 <p align="center">
