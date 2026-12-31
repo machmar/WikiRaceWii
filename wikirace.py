@@ -2311,8 +2311,10 @@ def make_handler(state, net, hub):
                 # can't play would keep it from ever being over.
                 playable = not race or not no_target(race)
                 players = [state.player(s) if playable else None for s in seats]
+                out += self.wii_line("here", ", ".join(p["name"] for p in state.everyone(race)))
                 if race is None:
                     return out
+                out += self.wii_line("now", race_line(race).replace("a race: ", "", 1).replace("->", "\u2192"))
                 out += self.wii_line("race", race["race_id"], int(playable), int(state.race_live(race)),
                                      int(race.get("allow_back", True)), race.get("time_limit") or 0)
                 out += self.wii_line("start", "Lost: everyone starts somewhere different" if race.get("lost")

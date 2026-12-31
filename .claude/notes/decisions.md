@@ -38,6 +38,11 @@ own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
   and it lays the page out too, so no pointer stops while another player loads.
 - **Players are guests.** "Wii 1" is whoever holds that remote tonight, and a
   name is a player here, so counting it would invent one.
+- **Televisions hide different amounts of the picture,** and one guess at it put
+  the panes off the screen. So Screen size is a setting, asked for on the first
+  start, and the menus keep to the middle where every television shows them.
+- **The number of players is chosen, not noticed.** At first any remote that
+  pressed A got a pane, and the screen changed shape as people joined.
 - **Left out:** Scavenger, Rabbit, the reveal vote, a contents list, pictures and
   formulas. Wii players still count in the reveal vote and can't cast one, so it
   can't pass while one of them is racing.

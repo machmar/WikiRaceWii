@@ -23,6 +23,7 @@ sys.path.insert(0, ROOT)
 import wikirace as w  # noqa: E402
 
 A, UP, DOWN, LEFT, RIGHT, PLUS, MINUS, B, ONE, TWO, HOME = (1 << i for i in range(11))
+JOIN, CONTROLS, SERVER, SIZE, LEAVE = range(5)
 SHOTS = os.environ.get("WIKIRACE_SHOTS")
 WORDS = " ".join("Some words to fill the page up with, number %d." % i for i in range(120))
 PAGES = {"Moon": ["Earth", "Sun", 'Café "X" & co'], "Sun": ["Moon", "Earth"], "Earth": ["Moon"],
@@ -70,8 +71,8 @@ subprocess.run(["gcc", "-std=gnu2x", "-g", "-O1", "-Wall", "-Wextra", "-Wno-miss
 
 
 class App:
-    def __init__(self, server, wide=854):
-        self.p = subprocess.Popen([program, os.path.join(ROOT, "wii", "data", "font.bin"), server, str(wide)],
+    def __init__(self, server, wide=854, edges="40 20"):
+        self.p = subprocess.Popen([program, os.path.join(ROOT, "wii", "data", "font.bin"), server, str(wide), edges],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                   env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
 
@@ -103,6 +104,25 @@ class App:
         self.press(who, A)
         return found == "1"
 
+    def menu(self, item):
+        """Goes down the menu with the arrows. The menu remembers where it was, and so does this."""
+        assert self.say()[0][1] == "menu", self.say()[0]
+        for _ in range((item - self.at) % 5):
+            self.press(0, DOWN)
+        self.at = item
+        self.press(0, A)
+
+    at = 0
+
+    def play(self, n):
+        self.menu(JOIN)
+        for _ in range((n - 1 - self.chosen) % 4):
+            self.press(0, RIGHT)
+        self.chosen = n - 1
+        self.press(0, A)
+
+    chosen = 0
+
     def shot(self, name):
         if SHOTS:
             self.do("shot %s" % os.path.join(SHOTS, name + ".ppm"))
@@ -121,24 +141,44 @@ def on(stage, *who):
 
 app = App("127.0.0.1:%d" % PORT)
 app.until("it finds the server and says which", lambda top, p: top[0] == "1" and top[2] == "127.0.0.1:%d" % PORT)
-for i in (0, 1):
-    app.press(i, A)
-app.until("two press A and are in", on("lobby", 0, 1))
+check("it opens on the menu", app.say()[0][1] == "menu")
+app.shot("menu")
+app.menu(CONTROLS)
+app.shot("controls")
+check("Controls opens", app.say()[0][1] == "controls")
+app.press(1, B)
+app.menu(JOIN)
+app.shot("players")
+check("joining asks how many", app.say()[0][1] == "players" and not state.locals, app.say()[0])
+app.press(0, B)
+app.play(2)
+app.until("two are seated without another press", on("lobby", 0, 1))
 check("they are guests on the server", sorted((p.name, p.guest) for p in state.locals.values()) == [("Wii 1", True), ("Wii 2", True)])
 app.do("aim 0 200 200")
 app.do("aim 1 600 200")
 app.shot("lobby")
 
+app.click(0, "*back")
+app.do("run 60")
+check("going back can be turned off for races started here", "not allowed" in app.say()[1][1]["page"])
+app.click(0, "*random")
+app.until("and is, for everybody", on("race", 0, 1))
+check("the server heard", state.active_race()["allow_back"] is False)
+app.press(0, HOME)
+check("HOME asks before leaving a race", app.say()[0][1] == "game")
+app.press(0, HOME)
+check("and then goes to the menu", app.say()[0][1] == "menu")
+app.until("nobody is left racing on the server", lambda top, p: not state.race_live(state.active_race()))
+app.play(3)
+app.until("three come back to its results", on("done", 0, 1), 6)
+app.click(0, "*back")
 start_race()
-app.until("a race started on a phone starts here", lambda top, p: p[0]["stage"] == p[1]["stage"] == "count", 3)
+app.until("a race started on a phone starts here", lambda top, p: p[0]["stage"] == p[1]["stage"] == p[2]["stage"] == "count", 3)
 app.shot("count")
-players = app.until("and counts down to the page", on("race", 0, 1))
+players = app.until("and counts down to the page", on("race", 0, 1, 2))
 check("the clock starts at nothing", float(players[0]["elapsed"]) < 0.5, players[0])
-check("two players share the whole screen, side by side",
-      players[0]["width"] == players[1]["width"] and int(players[0]["width"]) > 400 and players[2]["width"] == "0", players)
+check("the panes stay inside the edges", int(players[0]["width"]) == (854 - 80 - 4) // 2, players[0])
 app.shot("race2")
-app.press(3, A)
-app.until("a third joins in the middle of it", on("race", 3))
 app.do("hold 1 %d" % DOWN)
 app.do("run 400")
 app.do("hold 1 0")
@@ -170,25 +210,25 @@ app.until("the target ends it, and the results name everybody",
 race = state.active_race()
 won = next(r for r in race["results"].values() if r["name"] == "Wii 1")
 check("the server has the route", (won["path"], won["clicks"], won["finished"]) == (["Moon", "Sun", "Earth"], 3, True), won)
-app.press(3, ONE)
-app.press(3, ONE)
-app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 3)(top, p) and "Start a random race" in p[0]["page"])
+app.press(2, ONE)
+app.press(2, ONE)
+app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 2)(top, p) and "Start a random race" in p[0]["page"])
 app.shot("results")
 
 app.click(1, "*random")
-app.until("which starts one for all three", on("race", 0, 1, 3))
+app.until("which starts one for all three", on("race", 0, 1, 2))
 check("on the server too", state.active_race()["race_id"] != race["race_id"] and state.active_race()["initiator"] == "Wii 2")
 
 start_race(checkpoints=["Sun"], time_limit=7, allow_back=False)
-app.until("a race over a race takes everybody along", lambda top, p: on("race", 0, 1, 3)(top, p) and p[0]["goal"] == "Sun \u2192 Earth")
+app.until("a race over a race takes everybody along", lambda top, p: on("race", 0, 1, 2)(top, p) and p[0]["goal"] == "Sun \u2192 Earth")
 app.click(0, "Earth")
 app.until("the target without the stop says what is missing", lambda top, p: p[0]["stage"] == "race" and "Still to visit: Sun" in p[0]["note"])
 app.press(0, B)
 check("no going back where the race forbids it", "No going back" in app.say()[1][0]["note"])
-app.until("the time limit ends it", on("done", 0, 1, 3), 12)
+app.until("the time limit ends it", on("done", 0, 1, 2), 12)
 
 start_race()
-app.until("another", on("race", 0, 1, 3))
+app.until("another", on("race", 0, 1, 2))
 broken = True
 w.wii_article.cache_clear()
 app.click(1, "Sun")
@@ -206,16 +246,16 @@ check("nothing went wrong in memory", app.p.wait(10) == 0)
 
 app = App("127.0.0.1:%d" % PORT, 640)
 app.until("switched off and on", lambda top, p: top[0] == "1")
-app.press(0, A)
+app.play(1)
 app.until("a player is back in the race they were in", lambda top, p: on("race", 0)(top, p) and "count" != p[0]["stage"], 3)
 app.shot("one")
-check("HOME asks first in a race", app.press(0, HOME) == "0" and app.press(0, HOME) == "1")
 app.press(0, ONE)
 app.press(0, ONE)
 app.until("out", on("done", 0))
 start_race(kind="scavenger", list=["Sun"])
 app.until("a game the Wii can't play is said to be one", lambda top, p: p[0]["stage"] == "lobby" and "phone or a computer" in p[0]["page"])
-app.press(0, TWO)
+app.press(0, HOME)
+app.menu(SERVER)
 app.shot("setup")
 for _ in range(17):
     app.press(0, LEFT)
@@ -225,14 +265,27 @@ for want, was in zip("127000000001%05d" % PORT, "127000000001%05d" % PORT):
     app.press(0, RIGHT)
 app.press(0, A)
 top = app.say()[0]
-check("an address typed with a remote is kept", top[1] == "0" and top[3].split() == ["127.0.0.1:%d" % PORT], top)
+check("an address typed with a remote is kept", top[1] == "menu" and top[3].split() == ["server.txt", "127.0.0.1:%d" % PORT], top)
 app.until("and used", lambda top, p: top[0] == "1")
+app.menu(SIZE)
+app.do("hold 0 %d" % (LEFT | DOWN))
+app.do("run 400")
+app.do("hold 0 0")
+app.shot("size")
+app.press(0, A)
+top = app.say()[0]
+name, x, y = top[3].split()
+check("the screen can be made smaller, and that is kept", name == "screen.txt" and float(x) > 41 and float(y) > 21 and top[1] == "menu", top)
+app.do("aim 0 320 388")
+check("pointing at Leave and pressing A leaves", app.press(0, A) == "1")
 app.p.stdin.close()
 check("nothing went wrong in memory there either", app.p.wait(10) == 0)
 
-app = App("")
+app = App("", 854, "")
 app.do("run 100")
-check("with no server it asks for one", app.say()[0][1] == "1")
+check("the first start asks for the size of the screen", app.say()[0][1] == "size")
+app.press(0, A)
+check("and then for a server", app.say()[0][1] == "address")
 app.p.stdin.close()
 app.p.wait(10)
 

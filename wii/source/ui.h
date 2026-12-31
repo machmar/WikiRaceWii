@@ -20,7 +20,7 @@ uint32_t now_ms(void);
 void nap(int ms);
 void spawn(void *(*work)(void *), void *with);
 int online(void);                          /* 0 not yet, 1 yes, -1 it can't be */
-void save_server(const char *line);        /* so it is there next time */
+void save(const char *name, const char *line);     /* so it is there next time */
 
 /* ---- ui.c: pages and text ---- */
 #define BG 0x0d1117ff
@@ -63,7 +63,8 @@ void box(float x, float y, float w, float h, uint32_t color);
 char *http(const char *host, int port, const char *method, const char *path, const char *body);
 
 /* ---- game.c ---- */
-/* server: "address:port code", where the port and the code can be left out. */
-void game_init(const char *server, const char *console, int width, int height);
+/* server: "address:port code", where the port and the code can be left out.
+   edges: how much the television hides at the sides and at the top, or "". */
+void game_init(const char *server, const char *edges, const char *console, int width, int height);
 /* Whether it is time to leave. */
 int game_frame(const Pad pads[4]);

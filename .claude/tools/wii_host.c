@@ -3,7 +3,7 @@
    test_wii_app.py builds and drives it. It takes the sources in whole, so it can
    look inside them.
 
-     wii_host <font.bin> <address:port> <width>
+     wii_host <font.bin> <address:port> <width> <edges>
 
      aim P X Y       point at a place        link P NAME   ...or at a link
      off P           point nowhere           press P BITS  for one frame
@@ -26,7 +26,7 @@ uint32_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); r
 void nap(int ms) { usleep(ms * 1000); }
 void spawn(void *(*f)(void *), void *with) { pthread_t t; assert(!pthread_create(&t, NULL, f, with)); }
 int online(void) { return 1; }
-void save_server(const char *line) { snprintf(saved, sizeof saved, "%s", line); }
+void save(const char *name, const char *line) { snprintf(saved, sizeof saved, "%s %s", name, line); }
 void clip(int x, int y, int w, int h) { cx = x; cy = y; cw = w; ch = h; }
 
 static int texel(int x, int y) {
@@ -80,13 +80,14 @@ static int find(int who, const char *name) {
 }
 
 int main(int argc, char **argv) {
+	static const char *screens[] = {"menu", "address", "size", "controls", "players", "game"};
 	static const char *stages[] = {"off", "lobby", "count", "race", "done"};
 	char line[400], word[20], rest[300];
 	FILE *f = fopen(argv[1], "rb");
-	assert(argc == 4 && f && fread(sheet, 1, sizeof sheet, f) == sizeof sheet);
+	assert(argc == 5 && f && fread(sheet, 1, sizeof sheet, f) == sizeof sheet);
 	wide = atoi(argv[3]);
 	for (int i = 0; i < 4; i++) pads[i].connected = 1;
-	game_init(argv[2], "test", wide, 480);
+	game_init(argv[2], argv[4], "test", wide, 480);
 	while (fgets(line, sizeof line, stdin)) {
 		int who = 0, used = 0;
 		line[strcspn(line, "\r\n")] = 0;
@@ -106,7 +107,7 @@ int main(int argc, char **argv) {
 			for (int y = 0; y < 480; y++) fwrite(pic[y], 3, wide, f);
 			fclose(f);
 		} else if (!strcmp(word, "say")) {
-			printf("%d\t%d\t%s\t%s\n", reached, setting, place(), saved);
+			printf("%d\t%s\t%s\t%s\t%s\t%s\n", reached, screens[screen], place(), saved, race.now, race.here);
 			for (int i = 0; i < 4; i++) {
 				Player *p = &players[i];
 				const char *s = p->v.page ? p->v.page->html : "";

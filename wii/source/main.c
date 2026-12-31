@@ -16,7 +16,7 @@
 #include "ui.h"
 
 #define FIFO (256 * 1024)
-#define SERVER_FILE "sd:/apps/wikirace/server.txt"
+#define FOLDER "sd:/apps/wikirace/"
 
 static GXRModeObj *mode;
 static void *buffers[2];
@@ -60,7 +60,8 @@ static void video(void) {
 	Mtx still;
 	VIDEO_Init();
 	mode = VIDEO_GetPreferredMode(NULL);
-	/* The usual picture leaves black bars at the sides. */
+	/* The usual picture leaves black bars at the sides. The Screen size setting
+	   brings it back in on a television that cuts this off. */
 	mode->viWidth = 704;
 	mode->viXOrigin = (VI_MAX_WIDTH_NTSC - mode->viWidth) / 2;
 	buffers[0] = MEM_K0_TO_K1(SYS_AllocateFramebuffer(mode));
@@ -158,34 +159,42 @@ static void *connect_wii(void *unused) {
 
 /* The card may be missing, when the app came over the network. Then the address
    is only remembered until it is switched off. */
-void save_server(const char *line) {
-	FILE *f = fopen(SERVER_FILE, "w");
+void save(const char *name, const char *line) {
+	char path[80];
+	snprintf(path, sizeof path, FOLDER "%s", name);
+	FILE *f = fopen(path, "w");
 	if (!f) return;
 	fprintf(f, "%s\n", line);
 	fclose(f);
 }
 
+static void saved(const char *name, char *line, int room) {
+	char path[80];
+	snprintf(path, sizeof path, FOLDER "%s", name);
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	if (!fgets(line, room, f)) *line = 0;
+	fclose(f);
+}
+
 int main(void) {
 	int which = 1;
-	char server[128] = "", console[24];
+	char server[128] = "", edges[40] = "", console[24];
 	u8 mac[6] = {0};
 	video();
 	WPAD_Init();
 	WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
 	WPAD_SetVRes(WPAD_CHAN_ALL, width, height);
 	if (fatInitDefault()) {
-		FILE *f = fopen(SERVER_FILE, "r");
-		if (f) {
-			if (!fgets(server, sizeof server, f)) *server = 0;
-			fclose(f);
-		}
+		saved("server.txt", server, sizeof server);
+		saved("screen.txt", edges, sizeof edges);
 	}
 	/* Something that stays the same, so that a Wii switched off in the middle of
 	   a race comes back to the same players. */
 	net_get_mac_address(mac);
 	snprintf(console, sizeof console, "%02x%02x%02x%02x%02x%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 	spawn(connect_wii, NULL);
-	game_init(server, console, width, height);
+	game_init(server, edges, console, width, height);
 
 	while (SYS_MainLoop()) {
 		Pad pads[4] = {{0}};

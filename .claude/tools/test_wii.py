@@ -87,7 +87,7 @@ def go(sid, how, title="", elapsed=0, race=None):
 
 
 RULES = {"kind": "classic", "start": "Moon", "target": "Earth", "lang": "en"}
-check("with no race there is only the room", wii("b") == {"room": ["default"]})
+check("with no race there is the room and who is in it", wii("b") == {"room": ["default"], "here": ["Player 1"]}, wii("b"))
 ask("/api/start_race?sid=a", RULES)
 got = go("p", "start")[2]
 check("a colon in a title is still an article, and the section is dropped",
@@ -106,6 +106,7 @@ except ValueError:
     check("a language that isn't one never becomes an address", True)
 
 s = wii("b")
+check("and which race it is, for the menu", s["now"] == ["Moon \u2192 Earth"], s)
 check("a Wii player hears of the race", s["race"][1:3] == ["1", "1"] and s["b"][0] == "new" and s["b"][2] == "Earth", s)
 check("nobody can click before they start", go("b", "click", "Gold")[0][0] == "error")
 check("the start is a page and no click", go("b", "start")[:2] == (["ok", "", "0", "1", "Earth"], "Moon"))
