@@ -25,7 +25,7 @@ import wikirace as w  # noqa: E402
 
 A, UP, DOWN, LEFT, RIGHT, PLUS, MINUS, B, ONE, TWO, HOME = (1 << i for i in range(11))
 JOIN, PICTURES, SOUNDS, CONTROLS, SERVER, SIZE, LEAVE = range(7)
-NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES = range(9)
+NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES, MAKE = range(10)
 # The address sanitizer reserves tens of gigabytes that WSL 1 really takes from
 # Windows, so four of them at once leave nothing for anybody else. It is only
 # used when asked for, on one part at a time: WII_MEMORY=1 ... cards
@@ -48,11 +48,14 @@ def check(label, ok, detail=""):
 
 
 def fake_wikipedia(lang, **params):
+    if params["action"] == "opensearch":
+        return [params["search"], [t for t in w.wii_pool() if params["search"].lower() in t.lower()][:12]]
     if params["action"] == "query":
         if params.get("prop") == "linkshere":
             return {"query": {"pages": [{"title": params["titles"], "linkshere": [
                 {"title": t} for t, to in PAGES.items() if params["titles"] in to]}]}}
-        return {"query": {"pages": [{"title": t, "length": len(t)} for t in params["titles"].split("|")]}}
+        return {"query": {"pages": [{"title": t, "length": len(t), "description": "About " + t, "langlinks": [{"title": t + " cz"}]}
+                                    for t in params["titles"].split("|")]}}
     title = params["page"]
     asked.append(title)
     time.sleep(slow)
@@ -69,12 +72,12 @@ def fake_wikipedia(lang, **params):
 if len(sys.argv) < 2:
     # Each part has a server and a Wii of its own, so they run side by side.
     runs = [(name, subprocess.Popen([sys.executable, __file__, name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
-            for name in ("races", "hunts", "cards", "coins")]
+            for name in ("races", "hunts", "cards", "coins", "making")]
     bad = 0
     for name, run in runs:
         print(run.communicate()[0], flush=True)
         bad += run.returncode != 0
-    print("%d of 4 parts failed" % bad if bad else "all passed")
+    print("%d of 5 parts failed" % bad if bad else "all passed")
     sys.exit(1 if bad else 0)
 
 w.ask_wikipedia = fake_wikipedia
@@ -122,6 +125,8 @@ class App:
                  "pictures", "drawn", "page", "shows")
         return top, [dict(zip(names, r)) for r in rows]
 
+    strict = False
+
     def until(self, label, want, seconds=8):
         end = time.time() + seconds
         while True:
@@ -129,6 +134,8 @@ class App:
             top, players = self.say()
             if want(top, players) or time.time() > end:
                 check(label, want(top, players), (top, players))
+                if self.strict and not want(top, players):
+                    sys.exit("stopped there: what comes next builds on it")
                 return players
 
     def click(self, who, link):
@@ -351,11 +358,9 @@ def races():
     app.press(2, ONE)
     phone("/api/give_up", {})
     app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 2)(top, p) and "Random race" in p[0]["page"])
-    app.click(1, "*do:what=back")
-    app.until("going back is off", lambda top, p: 't="Going back" s="In a random race" rel' in p[1]["page"])
     app.click(1, "*do:what=random")
-    app.until("which starts one for all three, with no going back", on("race", 0, 1, 2))
-    check("on the server too", state.active_race()["allow_back"] is False and state.active_race()["initiator"] == "Wii 2")
+    app.until("which starts one for all three", on("race", 0, 1, 2), 10)
+    check("on the server too", state.active_race()["initiator"] == "Wii 2")
 
     # ---- rules, trouble ----
 
@@ -649,7 +654,150 @@ def coins():
     check("nothing went wrong in memory there either", app.p.wait(10) == 0)
 
 
-PARTS = {"races": races, "hunts": hunts, "cards": cards, "coins": coins}
+def making():
+    """Setting up every kind of game on the Wii."""
+    global app
+    app = App("127.0.0.1:%d" % PORT, names="Marek\t\t\t")
+    app.strict = True
+    app.until("it connects", lambda top, p: top[0] == "1")
+    app.play(2)
+    app.until("two are in", on("lobby", 0, 1))
+    draft = lambda: me(0).wii_draft
+
+    def make(kind):
+        app.until("%s: the lobby offers it" % kind, lambda top, p: "Create a game" in p[0]["page"], 10)
+        app.click(0, "*make")
+        app.until("%s: setup opens" % kind, lambda top, p: p[0]["menu"] == str(MAKE) and p[0]["shows"])
+        if "Which game?" not in app.say()[1][0]["shows"]:
+            app.click(0, "*do:what=modes")
+            app.until("%s: the games" % kind, shows(0, MAKE, "Which game?"))
+        if kind == "classic":
+            app.do("run 600")
+            app.shot("make-modes")
+        app.click(0, "*do:what=kind&game=" + kind)
+        app.until("%s: its setup" % kind, shows(0, MAKE, "Start the game", "How hard?"))
+
+    def launch(kind, *who):
+        app.click(0, "*do:what=launch")
+        app.until("%s: starts for everybody on the Wii" % kind, on("race", 0, 1), 10)
+        race = state.active_race()
+        check("%s: as that game" % kind, race["kind"] == kind and race["initiator"] == "Marek", race["kind"])
+        return race
+
+    def out():
+        for i in (0, 1):
+            app.press(i, ONE)
+            app.press(i, ONE)
+        app.until("everybody out", on("done", 0, 1))
+
+    make("classic")
+    app.do("run 700")
+    app.shot("make-classic")
+    check("a start and a target are there already", draft()["start"] and draft()["target"], draft())
+    app.until("the other one hears of it", lambda top, p: "$Setting up Classic" in p[1]["page"])
+    app.click(1, "*do:what=ready")
+    app.until("and can get ready meanwhile", shows(0, MAKE, "1 of 1 ready"))
+    app.click(0, "*do:what=pick&for=target")
+    app.until("picking a target offers some", shows(0, MAKE, "Where to?", "Some ideas"))
+    app.press(0, B)
+    app.until("B goes back to the setup, not out of it", shows(0, MAKE, "Start the game"))
+    app.click(0, "*do:what=pick&for=target")
+    app.until("again", shows(0, MAKE, "Where to?"))
+    app.click(0, "*keys title target")
+    app.do("type 0 black ho")
+    app.do("run 250")
+    app.shot("make-search")
+    app.do("enter 0")
+    app.until("a title can be searched for", shows(0, MAKE, "Found for", "Black hole"))
+    app.do("run 600")
+    app.shot("make-found")
+    app.click(0, "*do:what=set&page=Black+hole")
+    app.until("and picked", lambda top, p: draft()["target"] == "Black hole" and "Start the game" in p[0]["shows"])
+    app.click(0, "*do:what=preset&k=hard")
+    app.until("Hard is hard", lambda top, p: draft()["ban_hubs"] and draft()["time_limit"] == 600)
+    app.click(0, "*do:what=rule&k=allow_back")
+    app.until("and one rule of it can be changed", lambda top, p: draft()["allow_back"])
+    top, players = app.say()
+    check("without losing the place on the page", players[0]["menu"] == str(MAKE), players[0])
+    start = draft()["start"]
+    race = launch("classic")
+    check("with what was chosen", (race["start"], race["target"], race["ban_hubs"], race["allow_back"], race["time_limit"]) ==
+          (start, "Black hole", True, True, 600), race)
+    app.click(0, "*make")
+    check("nobody sets one up in the middle of a race", app.say()[1][0]["menu"] == "0")
+    out()
+
+    make("advanced")
+    for title in ("Gold", "Moon"):
+        app.click(0, "*do:what=pick&for=stop")
+        app.until("a stop", shows(0, MAKE, "By way of?"))
+        app.click(0, "*keys title stop")
+        app.do("type 0 " + title.lower())
+        app.do("enter 0")
+        app.until("found", shows(0, MAKE, "Found for", title))
+        app.click(0, "*do:what=set&page=%s&" % title)
+        app.until("%s is a stop" % title, lambda top, p: title in draft()["stops"] and "Start the game" in p[0]["shows"])
+    app.click(0, "*do:what=rule&k=in_order")
+    app.until("in order", lambda top, p: draft()["in_order"])
+    app.click(0, "*do:what=wins&mode=clicks")
+    app.until("fewest clicks", lambda top, p: draft()["mode"] == "clicks")
+    app.do("run 500")
+    app.shot("make-advanced")
+    race = launch("advanced")
+    check("the stops, their order and who wins", (race["checkpoints"], race["checkpoint_slots"], race["mode"]) == (["Gold", "Moon"], [1, 2], "clicks"), race)
+    out()
+
+    app.click(1, "*make")
+    app.until("two can each make one", shows(1, MAKE, "Which game?"))
+    make("lost")
+    race = launch("lost")
+    check("and a race starting puts the other's away", app.say()[1][1]["menu"] == "0", app.say()[1][1])
+    check("everybody starts somewhere else", len({me(i).run["path"][0] for i in (0, 1)}) == 2 and len(race["starts"]) == 12)
+    out()
+
+    make("scavenger")
+    race = launch("scavenger")
+    check("twenty to find, none of them the start", len(race["list"]) == 20 and race["start"] not in race["list"] and race["time_limit"] == 600, race)
+    out()
+
+    make("rabbit")
+    app.click(0, "*do:what=cycle&k=turn_limit")
+    app.until("longer turns", lambda top, p: draft()["turn_limit"] == 480)
+    race = launch("rabbit")
+    check("a rabbit with somewhere to go", race["turn_limit"] == 480 and race["rabbit"], race)
+    out()
+
+    make("foul")
+    app.click(0, "*do:what=rule&k=see_state")
+    app.until("open hands", lambda top, p: draft()["see_state"])
+    app.click(0, "*do:what=langs")
+    app.until("the languages", shows(0, MAKE, "Which Wikipedia?"))
+    app.click(0, "*do:what=lang&k=cs")
+    app.until("in Czech, with other articles", lambda top, p: draft()["lang"] == "cs" and draft()["start"].endswith(" cz"), 10)
+    app.do("run 500")
+    app.shot("make-foul")
+    race = launch("foul")
+    check("cards, bounties and the language", race["see_state"] and race["lang"] == "cs" and len(state.foul.bounties) == 2, race)
+    out()
+    app.click(1, "*do:what=random")
+    app.until("a random race is still one press", on("race", 0, 1), 10)
+    out()
+    app.press(0, HOME)
+    app.play(4)
+    app.until("four are in", on("lobby", 2, 3), 10)
+    for i in (2, 3):
+        app.until("each is offered it", lambda top, p: "Create a game" in p[i]["page"], 10)
+        app.click(i, "*make")
+        app.until("and gets the games", shows(i, MAKE, "Which game?"))
+    app.click(3, "*do:what=kind&game=classic")
+    app.until("in a small box too", shows(3, MAKE, "Start the game"))
+    app.do("run 600")
+    app.shot("make-four")
+    app.p.stdin.close()
+    check("nothing went wrong in memory", app.p.wait(10) == 0)
+
+
+PARTS = {"races": races, "hunts": hunts, "cards": cards, "coins": coins, "making": making}
 if len(sys.argv) > 1:
     PARTS[sys.argv[1]]()
     print("%s: %s" % (sys.argv[1], "%d failed" % len(fails) if fails else "all passed"), flush=True)

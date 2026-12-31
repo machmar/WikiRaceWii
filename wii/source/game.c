@@ -65,8 +65,8 @@ static void *work(void *with) {
 /* ---- the state of things ---- */
 
 enum { OFF, LOBBY, COUNT, RACE, DONE };
-enum { NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES };
-enum { NO_KEYS, FIND, NAME };
+enum { NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES, MAKE };
+enum { NO_KEYS, FIND, NAME, TITLE };
 
 /* The cards that aren't a view's to draw. */
 enum { OTHER_CARD = 1 << 10, TORCH = 1 << 11, TOMATO = 1 << 12, COLOURS = 1 << 13, COVERS = 1 << 14 };
@@ -110,7 +110,7 @@ typedef struct {
 	int queue[4], queued_n;                /* sounds waiting for the one before them */
 	uint32_t loud_until;
 	int keys, found, found_at;             /* the keyboard: what for, and where in the page */
-	char typed[40];
+	char typed[40], typed_for[12];         /* for: which end of a race a title is */
 	uint32_t keys_at;
 	char gold[300];
 	int gold_page;
@@ -125,6 +125,7 @@ typedef struct {
 	View m;
 	char asked[600], queued[600];          /* what the menu shows, and what to ask when it can be */
 	int queued_from, job_from, job_turn;
+	char first[260];                       /* what race setup opens with, if not its first page */
 	uint32_t opened, refresh_at, said_sum;
 	char aim[600];                         /* a tomato in the hand */
 } Player;
@@ -400,7 +401,8 @@ static void open_menu(Player *p, int which) {
 		char what[60];
 		snprintf(what, sizeof what, "what=names&as=Wii%%20%d", p->number + 1);
 		menu_ask(p, what, 1);
-	} else menu_ask(p, which == WHO ? "what=who" : which == THIS_RACE ? "what=race" : which == CARDS ? "what=cards" : "what=cover", 1);
+	} else menu_ask(p, which == WHO ? "what=who" : which == THIS_RACE ? "what=race" : which == CARDS ? "what=cards" : which == MAKE ? *p->first ? p->first : "what=make" : "what=cover", 1);
+	*p->first = 0;
 }
 
 static void menu_answered(Player *p) {
@@ -427,7 +429,7 @@ static void menu_answered(Player *p) {
 			float at = p->m.at;
 			uint32_t born = p->m.born;
 			/* A page that only came to be kept up to date stays where it was. */
-			int same = (from == 2 || p->menu == COVER) && p->m.page;
+			int same = (from == 2 || p->menu == COVER || !strcmp(word, "stay")) && p->m.page;
 			view_show(&p->m, page);
 			if (same) { p->m.at = at; p->m.born = born; }
 			page = NULL;
@@ -442,12 +444,19 @@ static void menu_answered(Player *p) {
 	poll_at = now_ms();
 }
 
+/* In a corner of race setup, and not on its first page: B goes back there. */
+static int picking(Player *p) {
+	static const char *CORNERS[] = {"what=pick", "what=search", "what=langs", "what=modes"};
+	for (int i = 0; i < 4; i++) if (!strncmp(p->asked, CORNERS[i], strlen(CORNERS[i]))) return 1;
+	return 0;
+}
+
 /* Asks again for what changes by itself while it is being looked at. */
 static void keep_menu(Player *p) {
 	/* So that the numbers under Play a sound go up as it plays. */
 	if (p->menu == SETTINGS && !later(p->refresh_at)) { p->refresh_at = now_ms() + 300; menu_ours(p); }
 	const char *what = p->menu == WHO ? "what=who" : p->menu == THIS_RACE ? "what=race" : p->menu == CARDS ? "what=cards" :
-		p->menu == COVER ? "what=cover" : NULL;
+		p->menu == COVER ? "what=cover" : p->menu == MAKE ? "what=setup" : NULL;
 	if (*p->queued && idle(&p->menu_job)) {
 		char s[600];
 		copy(s, sizeof s, p->queued);
@@ -455,6 +464,7 @@ static void keep_menu(Player *p) {
 		menu_ask(p, s, p->queued_from);
 	}
 	if (!what || later(p->refresh_at) || !idle(&p->menu_job) || p->menu_waits) return;
+	if (p->menu == MAKE && picking(p)) return;
 	/* One card being looked at, or the target being read, isn't the list. */
 	if ((p->menu == CARDS || p->menu == THIS_RACE) && strcmp(p->asked, what) && strncmp(p->asked, "what=vote", 9)) return;
 	menu_ask(p, what, 2);
@@ -494,6 +504,7 @@ static void follow(Player *p, const char *to, int menu) {
 	else if (!strcmp(to, "*yes")) { shut(p, 1); play(p, "quit"); if (idle(&p->job)) leave(p, "quit"); }
 	else if (!strcmp(to, "*no")) shut(p, 0);
 	else if (!strcmp(to, "*names")) open_menu(p, NAMES);
+	else if (!strcmp(to, "*make")) open_menu(p, MAKE);
 	else if (!strcmp(to, "*hear")) { sounds = 1; p->queued_n = 0; play(p, "win"); }
 	else if (!strcmp(to, "*speaker")) {
 		sounds = 1; speaker = !speaker;
@@ -507,7 +518,8 @@ static void follow(Player *p, const char *to, int menu) {
 	else if (!strncmp(to, "*keys", 5)) {
 		play(p, "open");
 		shut(p, 1);
-		p->keys = strcmp(to, "*keys name") ? FIND : NAME;
+		p->keys = !strncmp(to, "*keys title ", 12) ? TITLE : strcmp(to, "*keys name") ? FIND : NAME;
+		if (p->keys == TITLE) copy(p->typed_for, sizeof p->typed_for, to + 12);
 		p->keys_at = now_ms(); p->found = p->found_at = 0; *p->typed = 0;
 	}
 	else if (!strcmp(to, "*coin")) menu_ask(p, "what=coin", 0);
@@ -1200,10 +1212,20 @@ static void look_for(Player *p) {
 	if (p->found) view_found(&p->v, 0);
 }
 
+/* Back to race setup, with what was found if anything was looked for. */
+static void search(Player *p) {
+	char words[130];
+	escape(words, sizeof words, p->typed);
+	snprintf(p->first, sizeof p->first, *words ? "what=search&for=%s&q=%s" : "what=pick&for=%s", p->typed_for, words);
+	open_menu(p, MAKE);
+}
+
 static void close_keys(Player *p) {
-	if (p->keys == FIND && p->v.page) page_find(p->v.page, "");
+	int was = p->keys;
+	if (was == FIND && p->v.page) page_find(p->v.page, "");
 	p->keys = NO_KEYS;
 	play(p, "close");
+	if (was == TITLE) search(p);
 }
 
 static void found_step(Player *p, int by) {
@@ -1231,6 +1253,11 @@ static void type(Player *p, int key) {
 		menu_ask(p, what, 0);
 		p->keys = NO_KEYS;
 		return;
+	} else if (p->keys == TITLE) {
+		p->keys = NO_KEYS;
+		play(p, "yes");
+		search(p);
+		return;
 	} else { close_keys(p); return; }
 	play(p, "click");
 	if (p->keys == FIND) look_for(p);
@@ -1245,9 +1272,9 @@ static void keyboard(Player *p, const Pad *pad, uint32_t color) {
 	panel(p->x + 2, y, p->w - 4, high + 4, 9, look->panel, look->bg, fade(color, 0.6f));
 	/* What has been typed, with a line that blinks after it. */
 	panel(x + 6, y + 5, wide - 12, 22, 6, look->sunken, look->sunken, look->line);
-	icon(p->keys == FIND ? I_SEARCH : I_PERSON, x + 11, y + 8, 16, look->dim);
+	icon(p->keys == NAME ? I_PERSON : I_SEARCH, x + 11, y + 8, 16, look->dim);
 	float end = text(F_BOLD, *p->typed ? p->typed : "", x + 33, y + 6, 14.5f, look->fg);
-	if (!*p->typed) text(F_UI, p->keys == FIND ? "Words to find on this page" : "Your name", x + 36, y + 6, 14.5f, look->faint);
+	if (!*p->typed) text(F_UI, p->keys == FIND ? "Words to find on this page" : p->keys == TITLE ? "An article to look for" : "Your name", x + 36, y + 6, 14.5f, look->faint);
 	if (now_ms() / 450 % 2) box(end + 1, y + 9, 1.5f, 14, color);
 	if (p->keys == FIND && *p->typed) {
 		char s[40];
@@ -1261,15 +1288,15 @@ static void keyboard(Player *p, const Pad *pad, uint32_t color) {
 			{{K_SPACE, -1, "Space", 0.46f}, {K_DELETE, I_DELETE, "", 0.20f}, {K_DONE, -1, "OK", 0.34f}, {0}, {0}}};
 		float at = x + 6, top = y + 31 + row * (key_h + gap);
 		for (int i = 0; i < (row < 4 ? 10 : 5); i++) {
-			int key = row < 4 ? ROWS[row][i] : WIDE[p->keys == NAME][i].key;
+			int key = row < 4 ? ROWS[row][i] : WIDE[p->keys != FIND][i].key;
 			if (!key) break;
-			float w = row < 4 ? key_w : (wide - 12 + gap) * WIDE[p->keys == NAME][i].part - gap;
+			float w = row < 4 ? key_w : (wide - 12 + gap) * WIDE[p->keys != FIND][i].part - gap;
 			int hot = pad->aims && pad->x >= at && pad->x < at + w + gap && pad->y >= top && pad->y < top + key_h + gap;
 			Tone t = tone_of(key == K_DONE ? T_MAIN : hot ? T_EASY : T_NONE, look);
 			panel(at, top - hot, w, key_h, 5, t.top, t.bottom, hot ? t.accent : t.line);
 			char s[8] = {key < 1000 ? key : 0};
-			const char *name = row < 4 ? s : WIDE[p->keys == NAME][i].name;
-			if (row == 4 && WIDE[p->keys == NAME][i].shape >= 0) icon(WIDE[p->keys == NAME][i].shape, at + w / 2 - px * 0.6f, top + key_h / 2 - px * 0.6f - hot, px * 1.2f, t.fg);
+			const char *name = row < 4 ? s : key == K_DONE && p->keys == TITLE ? "Search" : WIDE[p->keys != FIND][i].name;
+			if (row == 4 && WIDE[p->keys != FIND][i].shape >= 0) icon(WIDE[p->keys != FIND][i].shape, at + w / 2 - px * 0.6f, top + key_h / 2 - px * 0.6f - hot, px * 1.2f, t.fg);
 			else text_mid(F_BOLD, name, at + w / 2, top + key_h / 2 - px * 0.67f - hot, px, t.fg);
 			if (hot && pad->pressed & B_A) press = key;
 			at += w + gap;
@@ -1327,10 +1354,11 @@ static void buttons(Player *p, unsigned hit) {
 		return;
 	}
 	if (p->keys) {
-		if (hit & B_B) close_keys(p);
+		if (hit & B_B) { if (p->keys == TITLE) *p->typed = 0; close_keys(p); }
 		else if (p->keys == FIND && hit & (B_LEFT | B_RIGHT)) found_step(p, hit & B_RIGHT ? 1 : -1);
 		return;
 	}
+	if (p->menu == MAKE && hit & B_B && picking(p) && *p->queued == 0) { play(p, "click"); menu_ask(p, "what=setup", 1); return; }
 	/* What covers a page can't be closed, only dealt with or looked past. */
 	if (p->menu != NO_MENU && p->menu != COVER) {
 		if (p->menu == QUIT && hit & B_1) { follow(p, "*yes", 1); return; }

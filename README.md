@@ -30,8 +30,8 @@ name if you gave it one with `WIKIRACE_ROOM`.
 | 1 | give up; it asks first, and 1 again is yes |
 | HOME | to the menu |
 
-Every game there is can be played from the Wii, and is set up on a phone or a
-computer; the Wii itself can only start a random race. A
+Every game there is can be played from the Wii and set up on it: **Create a game**
+in the lobby. One set up on a phone or a computer starts there too. A
 remote can be given the name of anybody who has raced here before, or a new one
 typed with the pointer, so that their scores count, and it is remembered. Without
 one, a player is a guest. Sounds come

@@ -234,7 +234,7 @@ checkout, in Git Bash:
 - `test_wii_app.py` plays races with the app's own code on a computer, against a
   real server with Wikipedia made up, and checks its memory use as it goes. Run it
   with `python3` in the same environment. Four parts run side by side; name one to
-  run it alone (`races`, `hunts`, `cards`, `coins`). It is held to 2 GB. The address
+  run it alone (`races`, `hunts`, `cards`, `coins`, `making`). It is held to 2 GB. The address
   sanitizer (`WII_MEMORY=1`, one part) reserves tens of gigabytes that WSL 1 really
   takes from Windows, and four at once left the PC with none. `test_wii.py` covers the server's half
   and runs anywhere.

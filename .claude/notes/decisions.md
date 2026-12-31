@@ -55,6 +55,11 @@ own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
 - **The article is in Liberation, the menus in Source Sans,** because the reading is
   meant to look like Wikipedia and the rest like WikiRace. In Wikipedia's colours
   only the article turns white; the light theme turns everything.
+- **Race setup is one player's, in their own box.** Not a screen for the whole TV: the
+  others can get ready, look around or make one too, and see who is making what. The
+  draft is on the server (`Player.wii_draft`), so the app only shows pages. It picks
+  from `POOL` in `ui.html`, read out of the file, so there is one list and not two;
+  presets, limits and words follow `openConfig` there and have to be kept in step.
 - **Sound goes past the library.** libogc puts every packet to a remote in a line
   that moves on when the remote confirms one, and a piece of sound isn't confirmed:
   half a click, and nothing ever again (its own commit from 2009 says playback

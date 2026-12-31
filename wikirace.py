@@ -2859,12 +2859,75 @@ WII_THINGS = {
     "ball": ("football", "basketball", "tennis ball", "volleyball", "American football"),
     "hat": ("top hat", "sun hat", "cap", "graduation cap", "helmet"),
 }
-# Well-linked articles, for a race started from the sofa.
-WII_POOL = ("Japan", "Egypt", "Iceland", "Antarctica", "Sahara", "Mount Everest", "Paris", "Istanbul", "Physics", "Evolution",
-            "DNA", "Black hole", "Periodic table", "Gold", "Volcano", "Moon", "Mars", "Albert Einstein", "Leonardo da Vinci",
-            "William Shakespeare", "Napoleon", "Cleopatra", "Charles Darwin", "Marie Curie", "Genghis Khan",
-            "Ludwig van Beethoven", "Vincent van Gogh", "Aristotle", "Pablo Picasso", "Pacific Ocean", "Photosynthesis",
-            "Mathematics")
+# The games, as race setup on the Wii offers them. The words are ui.html's.
+WII_MODES = {
+    "classic": ("Classic", "One start, one target, fastest time. Pick two articles and go.", "flag", "easy"),
+    "advanced": ("Advanced", "Checkpoints, banned hubs, fewest clicks: every rule the game has.", "map", "easy"),
+    "lost": ("Lost", "No start to pick: everyone wakes up somewhere different and races to the same target.", "globe", "defence"),
+    "scavenger": ("Scavenger", "Twenty articles, ten minutes. Visit as many as you can, in any order.", "book", "defence"),
+    "rabbit": ("Rabbit", "One of you runs, the rest hunt. Catch the rabbit and it's your turn to run.", "rabbit", "powerful"),
+    "foul": ("Foul play", "A plain race, except that everyone holds cards for ruining somebody else's.", "tomato", "fancy"),
+}
+WII_PRESETS = {
+    "easy": dict(show_positions=True, allow_back=True, allow_find=True, allow_peek=True, ban_hubs=False, handicap=False,
+                 allow_tables=True, toc=3, time_limit=0),
+    "normal": dict(show_positions=True, allow_back=False, allow_find=False, allow_peek=True, ban_hubs=False, handicap=False,
+                   allow_tables=False, toc=1, time_limit=0),
+    "hard": dict(show_positions=False, allow_back=False, allow_find=False, allow_peek=False, ban_hubs=True, handicap=False,
+                 allow_tables=False, toc=0, time_limit=600),
+}
+WII_SWITCHES = {
+    "allow_back": ("Going back", "B goes back a page", "back"), "allow_find": ("Finding words", "Search on a page", "search"),
+    "show_positions": ("Positions", "Everyone sees where the others are", "eye"),
+    "allow_peek": ("The vote", "The target page can be opened if all agree", "vote"),
+    "ban_hubs": ("No hub pages", "United States, World War II and the like are off-limits", "hidden"),
+    "allow_tables": ("Tables of links", "The ones at the foot of an article", "list"),
+    "handicap": ("Handicap", "The leaders of the standings start a little later", "timer"),
+    "see_state": ("Open hands", "Everyone sees everyone's cards and coins", "eye"),
+    "show_target": ("The rabbit's target", "Hunters see where it is heading", "place"),
+}
+# Pressed again, each goes on to the next.
+WII_CYCLES = {"toc": (0, 1, 2, 3), "time_limit": (0, 180, 300, 600, 900, 1200, 1800), "hunt_limit": (300, 600, 900, 1200),
+              "turn_limit": (120, 180, 300, 480), "card_limit": (0, 1, 2, 3, 5)}
+# Languages whose letters the app has.
+WII_LANGS = {"en": "English", "cs": "Čeština", "sk": "Slovenčina", "de": "Deutsch", "fr": "Français", "es": "Español", "it": "Italiano",
+             "pt": "Português", "nl": "Nederlands", "pl": "Polski", "sv": "Svenska", "fi": "Suomi", "da": "Dansk", "no": "Norsk",
+             "hu": "Magyar", "ro": "Română", "tr": "Türkçe", "id": "Bahasa Indonesia"}
+WII_HUNT = 20               # articles on a scavenger's list, as in ui.html
+WII_STOPS = 6
+
+
+@lru_cache(maxsize=1)
+def wii_pool():
+    """Well-linked articles to pick from: ui.html's own, which was chosen by hand,
+    so that there is one list of them and not two."""
+    with open(ui_path(), encoding="utf-8") as f:
+        listed = re.search(r"const POOL = \[(.*?)\];", f.read(), re.S)
+    return tuple(re.findall(r'"([^"]+)"', listed.group(1)))
+
+
+def wii_canonical(title, lang):
+    """What Wikipedia calls an article, or None if it hasn't got it."""
+    page = ask_wikipedia(lang, action="query", titles=title, redirects="1").get("query", {}).get("pages", [{"missing": True}])[0]
+    return None if page.get("missing") or page.get("invalid") else page["title"]
+
+
+def wii_articles(lang, avoid, ban_hubs, n):
+    """Some of the pool, as this language calls them: a redirect is a page nobody
+    can be on. Fewer than asked for if a small Wikipedia runs out."""
+    skip = {norm_name(t) for t in avoid} | (hub_titles(lang) if ban_hubs else set())
+    bag, out = random.sample(wii_pool(), len(wii_pool())), {}
+    while len(out) < n and bag:
+        some, bag = bag[:50], bag[50:]              # the most one question may be about
+        if lang != "en":
+            d = ask_wikipedia("en", action="query", titles="|".join(some), redirects="1", prop="langlinks", lllang=lang, lllimit="500")
+            some = [x["title"] for page in d.get("query", {}).get("pages", []) for x in page.get("langlinks", [])]
+            if not some:
+                continue
+        pages = ask_wikipedia(lang, action="query", titles="|".join(some), redirects="1").get("query", {}).get("pages", [])
+        random.shuffle(pages)
+        out.update((norm_name(p["title"]), p["title"]) for p in pages if not p.get("missing") and norm_name(p["title"]) not in skip)
+    return list(out.values())[:n]
 
 
 def make_handler(state, net, hub):
@@ -3237,18 +3300,21 @@ def make_handler(state, net, hub):
             out += t("button", "Ready!" if me.ready else "I'm ready", lit=me.ready, look={"tone": "good" if me.ready else "main", "icon": "ready"},
                      what="ready", value=int(not me.ready))
             if not live:
-                out += t("button", "Random race", look={"icon": "random"}, what="random")
+                out += t("button", "Create a game", rel="*make", look={"icon": "edit"}) + \
+                    t("button", "Random race", look={"icon": "random"}, what="random")
             out += t("player", me.name, "A guest: nothing is kept" if me.guest else "%d points so far" % (score or {"points": 0})["points"],
                      rel="*names", look={"color": me.color.lstrip("#"), "n": "Change"})
-            if not live:
-                out += t("toggle", "Going back", "In a random race", lit=not me.__dict__.get("wii_no_back"), look={"icon": "back"}, what="back")
             others = [p for p in state.everyone(race, but=sid) if not p["out"]]
+            # Whoever has race setup open on a Wii, and which game it is.
+            making = {p.id: (p.__dict__.get("wii_draft") or {}).get("kind") for p in state.locals.values()
+                      if now() - p.__dict__.get("wii_making", 0) < 6}
             if others:
                 out += "<h3>Also here</h3>" + "".join(t(
                     "player", p["name"], "Racing" if live and p["article"] and not p["finished"] and not p["gave_up"] else "",
-                    pills=["+Ready"] if p["ready"] else [], look={"color": p["color"].lstrip("#")}) for p in others)
+                    pills=["+Ready"] * bool(p["ready"]) + (["$Setting up " + (WII_MODES[making[p["id"]]][0] if making[p["id"]] else "a game")] if p["id"] in making else []),
+                    look={"color": p["color"].lstrip("#")}) for p in others)
             return out + "<p>%s</p>" % ("You're in for the next race." if live else
-                                        "Any game can be started on a phone or a computer: Classic, Lost, Scavenger, Rabbit, Foul play\u2026")
+                                        "Get ready and wait, or create a game yourself. One started on a phone or a computer begins here too.")
 
         def wii_news(self, race, me, run):
             """What has happened since this player was last told: (sound, words)."""
@@ -3599,16 +3665,289 @@ def make_handler(state, net, hub):
             self.act_ready({"value": q.get("value") == "1"}, me)
             return "ok", "", 0, "yes" if me.ready else "click"
 
-        def wii_do_back(self, q, me, race):
-            me.wii_no_back = not me.__dict__.get("wii_no_back")
-            return "ok", "", 0, "click"
-
         def wii_do_random(self, q, me, race):
             if state.race_live(race):
                 return "error", "A race is on already", 0, "no"
-            start, target = random.sample(WII_POOL, 2)
-            self.act_start_race({"kind": "classic", "start": start, "target": target, "lang": "en",
-                                 "allow_back": not me.__dict__.get("wii_no_back")}, me)
+            lang = (race or {}).get("lang") if (race or {}).get("lang") in WII_LANGS else "en"
+            try:
+                start, target = wii_articles(lang, (), False, 2)
+            except (OSError, ValueError, KeyError):
+                return "error", "Wikipedia isn't answering", 0, "no"
+            self.act_start_race({"kind": "classic", "start": start, "target": target, "lang": lang}, me)
+            return "ok", "", 0, "yes"
+
+        # -- setting up a game ----------------------------------------------
+        # One player's half-made game is theirs, on the server, so the others on
+        # the same Wii can get ready, look around or make one of their own.
+
+        def wii_do_make(self, q, me, race):
+            """Where Create a game goes: on with the one that was being made."""
+            me.wii_making = now()
+            return self.wii_setup(me) if me.__dict__.get("wii_draft") else self.wii_do_modes(q, me, race)
+
+        def wii_do_modes(self, q, me, race):
+            me.wii_making = now()
+            return "<h1>Which game?</h1>" + "".join(
+                self.wii_tile("card", name, blurb, look={"art": art, "tone": tone}, what="kind", game=kind)
+                for kind, (name, blurb, art, tone) in WII_MODES.items())
+
+        def wii_do_kind(self, q, me, race):
+            kind, old = q.get("game"), me.__dict__.get("wii_draft") or {}
+            if kind not in WII_MODES:
+                return "error", "There's no such game", 0, "no"
+            lang = old.get("lang") or ((race or {}).get("lang") if (race or {}).get("lang") in WII_LANGS else "en")
+            draft = dict({"start": "", "target": "", "stops": [], "in_order": False, "mode": "time", "list": [], "spare": [], "hunt_limit": 600,
+                          "turn_limit": 300, "card_limit": 0, "see_state": False, "show_target": False}, **WII_PRESETS["easy"])
+            draft.update(old, kind=kind, lang=lang)
+            me.wii_draft = draft
+            return self.wii_rolled(me, fresh=False)
+
+        def wii_rolled(self, me, fresh=True, word="ok"):
+            """Fills in what the game needs and hasn't got, or all of it anew."""
+            d = me.wii_draft
+            try:
+                if fresh or len(d["spare"]) < 6:
+                    d["spare"] = wii_articles(d["lang"], (), d["ban_hubs"], 45)
+                if fresh:
+                    d["start"] = d["target"] = ""
+                    d["list"] = []
+                for end in ("start", "target"):
+                    if not d[end] and d["spare"]:
+                        d[end] = d["spare"].pop()
+                if d["kind"] == "scavenger" and len(d["list"]) < WII_HUNT:
+                    more = [t for t in d["spare"] if norm_name(t) not in {norm_name(x) for x in d["list"] + [d["start"]]}]
+                    d["list"] = (d["list"] + more)[:WII_HUNT]
+                    d["spare"] = [t for t in d["spare"] if t not in d["list"]]
+            except (OSError, ValueError, KeyError):
+                return word, "Wikipedia isn't answering. Try to roll again", 0, "no", self.wii_setup(me)
+            return word, "", 0, "whoosh" if fresh else "yes", self.wii_setup(me)
+
+        def wii_setup(self, me):
+            """The game as it stands, and everything about it that can be changed."""
+            t, d = self.wii_tile, me.wii_draft
+            name, _, art, tone = WII_MODES[d["kind"]]
+            kind, minutes = d["kind"], lambda n: "%d minutes" % (n // 60) if n else "No limit"
+            out = "<h1>%s</h1>" % name + t("button", "Start the game", look={"icon": "play", "tone": "good"}, what="launch")
+            with state.lock:
+                here = [p for p in state.locals.values() if p.alive() and p is not me]
+                ready = sum(p.ready for p in here)
+            if here:
+                out += t("row", "%d of %d ready" % (ready, len(here)), pills=[("+" if p.ready else "") + p.name for p in here], look={"icon": "ready"})
+            if kind != "lost":
+                out += t("row", d["start"] or "Pick a start", "Where everyone starts", look={"icon": "run", "tone": "easy", "n": "Change"}, what="pick", **{"for": "start"})
+            if kind == "advanced":
+                for i, stop in enumerate(d["stops"]):
+                    out += t("row", stop, "Stop %d" % (i + 1) + ("" if d["in_order"] else ", whenever they like"),
+                             look={"icon": "place", "tone": "powerful", "n": "Remove"}, what="unstop", i=i)
+            if kind not in NO_TARGET:
+                out += t("row", d["target"] or "Pick a target", "Where they have to get to", look={"art": "target", "tone": "easy", "n": "Change"},
+                         what="pick", **{"for": "target"})
+            if kind == "scavenger":
+                out += t("row", "%d articles to find" % len(d["list"]), pills=d["list"], look={"icon": "list"})
+            out += t("button", "Roll the dice", look={"icon": "random"}, what="roll")
+            if kind == "advanced":
+                if len(d["stops"]) < WII_STOPS:
+                    out += t("button", "Add a stop", look={"icon": "place"}, what="pick", **{"for": "stop"})
+                if len(d["stops"]) > 1:
+                    out += t("toggle", "Stops in this order", lit=d["in_order"], look={"icon": "list"}, what="rule", k="in_order")
+                out += "<h3>Who wins?</h3>" + t("button", "Fastest", lit=d["mode"] == "time", look={"icon": "timer"}, what="wins", mode="time") + \
+                    t("button", "Fewest clicks", lit=d["mode"] == "clicks", look={"icon": "star"}, what="wins", mode="clicks")
+            step = lambda k, title, value, icon: t("row", title, value, look={"icon": icon, "n": "Change"}, what="cycle", k=k)
+            switch = lambda k: t("toggle", *WII_SWITCHES[k][:2], lit=d[k], look={"icon": WII_SWITCHES[k][2]}, what="rule", k=k)
+            if kind == "rabbit":
+                out += "<h3>The hunt</h3>" + step("turn_limit", "For each rabbit", minutes(d["turn_limit"]), "wait") + switch("show_target")
+            if kind == "foul":
+                out += "<h3>The cards</h3>" + step("card_limit", "On one player at once", "At most %d cards" % d["card_limit"] if d["card_limit"] else "Any number of cards", "hidden") + \
+                    switch("see_state")
+            out += "<h3>How hard?</h3>" + "".join(t("button", k.capitalize(), lit=all(d[x] == v for x, v in rules.items()), look={"icon": icon}, what="preset", k=k)
+                                                  for (k, rules), icon in zip(WII_PRESETS.items(), ("down", "people", "up")))
+            limit = "hunt_limit" if kind == "scavenger" else "time_limit"
+            out += step(limit, "Time limit", minutes(d[limit]), "wait")
+            out += "".join(switch(k) for k in ("allow_back", "allow_find", "show_positions", "allow_peek", "ban_hubs", "allow_tables", "handicap")
+                           # Neither has a target to open, and a rabbit has to be seen.
+                           if not (k == "allow_peek" and kind in NO_TARGET) and not (kind == "rabbit" and k in ("show_positions", "handicap")))
+            out += step("toc", "Contents", ("Off", "Main sections", "Sections and subsections", "Everything")[d["toc"]], "list")
+            out += t("row", "Language", WII_LANGS[d["lang"]], look={"icon": "info", "n": "Change"}, what="langs")
+            return out + t("button", "Another game", look={"icon": "back"}, what="modes")
+
+        def wii_do_setup(self, q, me, race):
+            """The same again, for the menu to be up to date."""
+            return self.wii_do_make(q, me, race)
+
+        def wii_made(self, me, sound="click", note=""):
+            me.wii_making = now()
+            return "stay", note, 0, sound, self.wii_setup(me)
+
+        def wii_drafted(self, me):
+            return me.__dict__.get("wii_draft")
+
+        def wii_do_roll(self, q, me, race):
+            return self.wii_rolled(me, word="stay") if self.wii_drafted(me) else self.wii_do_modes(q, me, race)
+
+        def wii_do_rule(self, q, me, race):
+            d, k = self.wii_drafted(me), q.get("k")
+            if not d or k != "in_order" and k not in WII_SWITCHES:
+                return "error", "There's no such rule", 0, "no"
+            d[k] = not d[k]
+            return self.wii_made(me)
+
+        def wii_do_cycle(self, q, me, race):
+            d, k = self.wii_drafted(me), q.get("k")
+            if not d or k not in WII_CYCLES:
+                return "error", "There's no such rule", 0, "no"
+            steps = WII_CYCLES[k]
+            d[k] = steps[(steps.index(d[k]) + 1) % len(steps)] if d[k] in steps else steps[0]
+            return self.wii_made(me)
+
+        def wii_do_preset(self, q, me, race):
+            d = self.wii_drafted(me)
+            if not d or q.get("k") not in WII_PRESETS:
+                return "error", "There's no such rule", 0, "no"
+            d.update(WII_PRESETS[q["k"]])
+            return self.wii_made(me)
+
+        def wii_do_wins(self, q, me, race):
+            d = self.wii_drafted(me)
+            if not d:
+                return self.wii_do_modes(q, me, race)
+            d["mode"] = "clicks" if q.get("mode") == "clicks" else "time"
+            return self.wii_made(me)
+
+        def wii_do_unstop(self, q, me, race):
+            d, i = self.wii_drafted(me), q.get("i", "")
+            if d and i.isdigit() and int(i) < len(d["stops"]):
+                del d["stops"][int(i)]
+            return self.wii_made(me) if d else self.wii_do_modes(q, me, race)
+
+        def wii_do_langs(self, q, me, race):
+            d = self.wii_drafted(me)
+            if not d:
+                return self.wii_do_modes(q, me, race)
+            me.wii_making = now()
+            return "<h1>Which Wikipedia?</h1>" + "".join(self.wii_tile("button", name, lit=k == d["lang"], what="lang", k=k) for k, name in WII_LANGS.items())
+
+        def wii_do_lang(self, q, me, race):
+            d = self.wii_drafted(me)
+            if not d or q.get("k") not in WII_LANGS:
+                return "error", "There's no such language", 0, "no"
+            if q["k"] != d["lang"]:
+                d.update(lang=q["k"], stops=[], spare=[])       # their articles have other names there
+                return self.wii_rolled(me)
+            return self.wii_made(me)
+
+        def wii_do_pick(self, q, me, race, found=None):
+            """Choosing an article: some to pick from, what was searched for, or a die."""
+            d, end = self.wii_drafted(me), q.get("for")
+            if not d or end not in ("start", "target", "stop"):
+                return self.wii_do_modes(q, me, race)
+            me.wii_making = now()
+            t = self.wii_tile
+            out = "<h1>%s</h1>" % {"start": "Where from?", "target": "Where to?", "stop": "By way of?"}[end]
+            out += t("button", "Search", rel="*keys title " + end, look={"icon": "search", "tone": "main"}) + \
+                t("button", "Surprise me", look={"icon": "random"}, what="set", page=random.choice(d["spare"]) if d["spare"] else "", **{"for": end})
+            if found is None:
+                out += "<h3>Some ideas</h3>" if d["spare"] else ""
+                found = d["spare"][:10]
+            elif found:
+                out += "<h3>Found for \u201c%s\u201d</h3>" % html.escape(q.get("q", ""))
+            else:
+                out += t("row", "Nothing found", "for \u201c%s\u201d" % q.get("q", ""), look={"icon": "info"})
+            return out + "".join(t("row", title, look={"icon": "place"}, what="set", page=title, **{"for": end}) for title in found)
+
+        def wii_do_search(self, q, me, race):
+            d = self.wii_drafted(me)
+            if not d:
+                return self.wii_do_modes(q, me, race)
+            try:
+                found = ask_wikipedia(d["lang"], action="opensearch", search=q.get("q", ""), limit="12", namespace="0")[1] if q.get("q", "").strip() else []
+            except (OSError, ValueError, KeyError, IndexError):
+                return "error", "Wikipedia isn't answering. Try that again", 0, "no", self.wii_do_pick(q, me, race)
+            return self.wii_do_pick(q, me, race, found)
+
+        def wii_do_set(self, q, me, race):
+            d, end = self.wii_drafted(me), q.get("for")
+            if not d or end not in ("start", "target", "stop"):
+                return self.wii_do_modes(q, me, race)
+            try:
+                title = wii_canonical(q["page"], d["lang"]) if q.get("page") else None
+            except (OSError, ValueError, KeyError):
+                return "error", "Wikipedia isn't answering. Try that again", 0, "no", self.wii_do_pick(q, me, race)
+            if not title:
+                return "error", "Wikipedia has no such article", 0, "no", self.wii_do_pick(q, me, race)
+            others = [d[x] for x in ("start", "target") if x != end and not (d["kind"] == "lost" and x == "start")] + d["stops"] * (d["kind"] == "advanced")
+            if norm_name(title) in map(norm_name, others):
+                return "error", title + " is on the way already", 0, "no", self.wii_do_pick(q, me, race)
+            if end == "stop":
+                d["stops"] = (d["stops"] + [title])[:WII_STOPS]
+            else:
+                d[end] = title
+            d["list"] = [x for x in d["list"] if norm_name(x) != norm_name(d["start"])]
+            d["spare"] = [x for x in d["spare"] if norm_name(x) != norm_name(title)]
+            me.wii_making = now()
+            return self.wii_rolled(me, fresh=False)
+
+        def wii_do_launch(self, q, me, race):
+            """Starts it, for everybody on the server."""
+            d = self.wii_drafted(me)
+            if not d:
+                return self.wii_do_modes(q, me, race)
+            no = lambda why: ("stay", why, 0, "no", self.wii_setup(me))
+            with state.lock:
+                if state.race_live(state.active_race()):
+                    return no("A race is still on. Wait for the last one to finish")
+                alone = len([p for p in state.locals.values() if p.alive()]) + len(state.peers) < 2
+            kind, lang = d["kind"], d["lang"]
+            if kind == "rabbit" and alone:
+                return no("A rabbit needs somebody to run from")
+            if kind != "lost" and not d["start"] or kind not in NO_TARGET and not d["target"]:
+                return no("Pick where it starts and where it ends")
+            stops = d["stops"] if kind == "advanced" else []
+            if kind not in NO_TARGET + ("lost",) and norm_name(d["start"]) == norm_name(d["target"]):
+                return no("The start and the target are the same article")
+            body = {k: d[k] for k in WII_PRESETS["easy"]}
+            body.update(kind=kind, lang=lang, start="" if kind == "lost" else d["start"], target="" if kind in NO_TARGET else d["target"], lost=kind == "lost",
+                        checkpoints=stops, checkpoint_slots=[i + 1 if d["in_order"] else 0 for i in range(len(stops))],
+                        mode=d["mode"] if kind == "advanced" else "time", turn_limit=d["turn_limit"], show_target=d["show_target"],
+                        card_limit=d["card_limit"], see_state=d["see_state"])
+            if kind == "scavenger":
+                body.update(time_limit=d["hunt_limit"], list=d["list"])
+                if d["ban_hubs"]:
+                    try:
+                        # The rule may be newer than the list: topped up, as in a browser.
+                        body["list"] = [x for x in d["list"] + d["spare"] if norm_name(x) not in hub_titles(lang) | {norm_name(d["start"])}][:WII_HUNT]
+                    except (OSError, ValueError, KeyError):
+                        pass
+                if len(body["list"]) < 10:
+                    return no("Too few articles on the list. Roll the dice")
+            try:
+                if kind == "lost":
+                    body["starts"] = wii_articles(lang, [d["target"]], d["ban_hubs"], 12)
+                    if len(body["starts"]) < 2:
+                        return no("Couldn't find starting pages. Try again")
+                elif kind == "rabbit":
+                    body["targets"] = wii_articles(lang, [d["start"]], d["ban_hubs"], 40)
+                    if len(body["targets"]) < 10:
+                        return no("Too few articles in that language for a rabbit")
+            except (OSError, ValueError, KeyError):
+                return no("Wikipedia isn't answering. Try again")
+            if kind == "foul":
+                # For a New target, and for the bounties. The race goes ahead
+                # without them, as it does from a browser.
+                try:
+                    some = wii_articles(lang, [d["start"], d["target"]], d["ban_hubs"], 40)
+                    about = ask_wikipedia(lang, action="query", titles="|".join(some[20:]), prop="description").get("query", {}).get("pages", [])
+                    body.update(targets=some[:20], bounties=[{"title": x["title"], "hint": x["description"]} for x in about if x.get("description")])
+                except (OSError, ValueError, KeyError):
+                    pass
+            try:
+                said = self.act_start_race(body, me)
+            except ValueError as e:
+                return no(str(e).capitalize())
+            if not said["ok"]:
+                return no(said["error"])
+            me.wii_making = 0
+            # The next one starts from this one's rules, but not its route.
+            d.update(start="", target="", list=[])
             return "ok", "", 0, "yes"
 
         def wii_do_timeup(self, q, me, race):
