@@ -320,12 +320,21 @@ back to a finished race is its row in Earlier races.
 
 | Thing | Where |
 |---|---|
-| Players, the race, what each is looking at | `wii/source/game.c` |
-| A page out of its HTML, broken into lines and drawn | `wii/source/ui.c` |
+| Players, the race, menus, what lies over a page | `wii/source/game.c` |
+| A page out of its HTML, broken into lines and drawn, and what a card does to it | `wii/source/ui.c` |
 | One question to the server and its answer | `wii/source/net.c` |
-| The graphics chip, remotes, SD card and network | `wii/source/main.c` |
-| The server's half: a page as text, the race in lines, a move | `class WiiText`, `def wii_state`, `def wii_go` in `wikirace.py` |
+| The graphics chip, pictures, remotes and their speakers, SD card and network | `wii/source/main.c` |
+| The server's half: a page as text, the race in lines, a move, a menu | `class WiiText`, `def wii_state`, `def wii_go`, `def wii_do` in `wikirace.py` |
 
-The app asks `/api/wii` once a second how things stand and starts, resumes or
-ends each player's race from the answer (`stands`). A click is one `Job`, done
-by that player's thread and taken up by the next frame (`answered`).
+The app asks `/api/wii` more than once a second how things stand and starts,
+resumes or ends each player's race from the answer (`stands`). What happened since
+it last asked comes as `news` lines, each told once (`wii_news`), and the cards on
+a player as `hit` lines (`take_hits`).
+
+Each player has three `Job`s with a thread each: one that moves them, one for
+their menu, one for pictures. A frame takes up whatever has been answered and
+never waits. An answer that was asked for before the last move is thrown away
+(`moved_at`).
+
+A link that starts with `*` isn't an article. `*do:` goes to the server's
+`wii_do_<what>` with the rest as its query; the others are `follow`'s.

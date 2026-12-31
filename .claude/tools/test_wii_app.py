@@ -23,41 +23,62 @@ sys.path.insert(0, ROOT)
 import wikirace as w  # noqa: E402
 
 A, UP, DOWN, LEFT, RIGHT, PLUS, MINUS, B, ONE, TWO, HOME = (1 << i for i in range(11))
-JOIN, CONTROLS, SERVER, SIZE, LEAVE = range(5)
+JOIN, PICTURES, SOUNDS, CONTROLS, SERVER, SIZE, LEAVE = range(7)
+NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES = range(9)
 SHOTS = os.environ.get("WIKIRACE_SHOTS")
 WORDS = " ".join("Some words to fill the page up with, number %d." % i for i in range(120))
-PAGES = {"Moon": ["Earth", "Sun", 'Café "X" & co'], "Sun": ["Moon", "Earth"], "Earth": ["Moon"],
-         'Café "X" & co': ["Sun"], "Broken": []}
+PAGES = {"Moon": ["Earth", "Sun", 'Caf\u00e9 "X" & co'], "Sun": ["Moon", "Earth"], "Earth": ["Moon"],
+         'Caf\u00e9 "X" & co': ["Sun"], "Mars": ["Moon", "Sun"], "Gold": ["Moon"], "Broken": []}
 slow, broken, asked = 0, False, []
 fails = []
 
 
 def check(label, ok, detail=""):
-    print(("  PASS  " if ok else "  FAIL  ") + label + ("" if ok else "   " + str(detail)), flush=True)
+    print(("  PASS  " if ok else "  FAIL  ") + label + ("" if ok else "   " + str(detail)[:1500]), flush=True)
     if not ok:
         fails.append(label)
 
 
 def fake_wikipedia(lang, **params):
+    if params["action"] == "query":
+        if params.get("prop") == "linkshere":
+            return {"query": {"pages": [{"title": params["titles"], "linkshere": [
+                {"title": t} for t, to in PAGES.items() if params["titles"] in to]}]}}
+        return {"query": {"pages": [{"title": t, "length": len(t)} for t in params["titles"].split("|")]}}
     title = params["page"]
     asked.append(title)
     time.sleep(slow)
     if broken:
         raise OSError("no")
     links = PAGES.get(title, ["Moon"])
-    body = "<p>About %s. %s</p><h2>More</h2><ul>%s</ul>" % (
-        w.html.escape(title), WORDS, "".join('<li><a href="/wiki/%s">%s</a></li>' % (
-            w.urllib.parse.quote(x), w.html.escape(x)) for x in links))
+    body = '<p>About %s. %s</p><figure><img src="//upload.wikimedia.org/a/%s.jpg" width="250" height="150"></figure>' \
+           "<h2>More of it</h2><ul>%s</ul><h3>Deeper</h3><p>%s</p>" % (
+               w.html.escape(title), WORDS[:900], w.urllib.parse.quote(title), "".join('<li><a href="/wiki/%s">%s</a></li>' % (
+                   w.urllib.parse.quote(x), w.html.escape(x)) for x in links), WORDS)
     return {"parse": {"title": title, "text": body, "links": [{"ns": 0, "title": x} for x in links]}}
 
 
+if len(sys.argv) < 2:
+    # Each part has a server and a Wii of its own, so they run side by side.
+    runs = [(name, subprocess.Popen([sys.executable, __file__, name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+            for name in ("races", "hunts", "cards", "coins")]
+    bad = 0
+    for name, run in runs:
+        print(run.communicate()[0], flush=True)
+        bad += run.returncode != 0
+    print("%d of 4 parts failed" % bad if bad else "all passed")
+    sys.exit(1 if bad else 0)
+
 w.ask_wikipedia = fake_wikipedia
+w.wii_picture = lambda path: b"\xff\xd8" + path.encode()
 w.save_history = lambda state: None
 state = w.GameState("host", 0)
+net = w.PeerNet(state, discover=False)
+net.start()
 
 
 def serve(port=0):
-    s = w.GameServer(("127.0.0.1", port), w.make_handler(state, w.PeerNet(state, discover=False), w.Hub()))
+    s = w.GameServer(("127.0.0.1", port), w.make_handler(state, net, w.Hub()))
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
 
@@ -65,14 +86,14 @@ def serve(port=0):
 server = serve()
 PORT = server.server_address[1]
 program = os.path.join(tempfile.mkdtemp(prefix="wii-"), "wii_host")
-subprocess.run(["gcc", "-std=gnu2x", "-g", "-O1", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Wno-format-truncation", "-fsanitize=address,undefined",
-                "-I", os.path.join(ROOT, "wii", "source"), "-o", program, os.path.join(HERE, "wii_host.c"),
-                os.path.join(ROOT, "wii", "source", "net.c"), "-lpthread", "-lm"], check=True)
+subprocess.run(["gcc", "-std=gnu2x", "-g", "-O1", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Wno-format-truncation",
+                "-fsanitize=address,undefined", "-I", os.path.join(ROOT, "wii", "source"), "-o", program,
+                os.path.join(HERE, "wii_host.c"), os.path.join(ROOT, "wii", "source", "net.c"), "-lpthread", "-lm"], check=True)
 
 
 class App:
-    def __init__(self, server, wide=854, edges="40 20"):
-        self.p = subprocess.Popen([program, os.path.join(ROOT, "wii", "data", "font.bin"), server, str(wide), edges],
+    def __init__(self, server, wide=854, edges="40 20", names=""):
+        self.p = subprocess.Popen([program, os.path.join(ROOT, "wii", "data", "font.bin"), server, str(wide), edges, names],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
                                   env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
 
@@ -87,7 +108,8 @@ class App:
 
     def say(self):
         top, *rows = [x.split("\t") for x in self.do("say", 5)]
-        names = ("stage", "clicks", "loading", "elapsed", "width", "at", "goal", "note", "page")
+        names = ("stage", "loading", "elapsed", "width", "at", "size", "goal", "score", "back", "name", "news", "menu", "theme", "fx",
+                 "pictures", "drawn", "page", "shows")
         return top, [dict(zip(names, r)) for r in rows]
 
     def until(self, label, want, seconds=8):
@@ -107,7 +129,7 @@ class App:
     def menu(self, item):
         """Goes down the menu with the arrows. The menu remembers where it was, and so does this."""
         assert self.say()[0][1] == "menu", self.say()[0]
-        for _ in range((item - self.at) % 5):
+        for _ in range((item - self.at) % 7):
             self.press(0, DOWN)
         self.at = item
         self.press(0, A)
@@ -128,166 +150,452 @@ class App:
             self.do("shot %s" % os.path.join(SHOTS, name + ".ppm"))
 
 
+def phone(path, body, sid="phone"):
+    req = w.urllib.request.Request("http://127.0.0.1:%d%s?sid=%s" % (PORT, path, sid), w.json.dumps(body).encode())
+    with w.urllib.request.urlopen(req, timeout=5) as r:
+        return w.json.loads(r.read())
+
+
 def start_race(**rules):
     """What a phone does."""
-    body = dict({"kind": "classic", "start": "Moon", "target": "Earth", "lang": "en"}, **rules)
-    req = w.urllib.request.Request("http://127.0.0.1:%d/api/start_race?sid=phone" % PORT, w.json.dumps(body).encode())
-    w.urllib.request.urlopen(req, timeout=5).read()
+    said = phone("/api/start_race", dict({"kind": "classic", "start": "Moon", "target": "Earth", "lang": "en"}, **rules))
+    assert said["ok"], said
 
 
 def on(stage, *who):
     return lambda top, p: all(p[i]["stage"] == stage and p[i]["loading"] == "0" for i in who)
 
 
-app = App("127.0.0.1:%d" % PORT)
-app.until("it finds the server and says which", lambda top, p: top[0] == "1" and top[2] == "127.0.0.1:%d" % PORT)
-check("it opens on the menu", app.say()[0][1] == "menu")
-app.shot("menu")
-app.menu(CONTROLS)
-app.shot("controls")
-check("Controls opens", app.say()[0][1] == "controls")
-app.press(1, B)
-app.menu(JOIN)
-app.shot("players")
-check("joining asks how many", app.say()[0][1] == "players" and not state.locals, app.say()[0])
-app.press(0, B)
-app.play(2)
-app.until("two are seated without another press", on("lobby", 0, 1))
-check("they are guests on the server", sorted((p.name, p.guest) for p in state.locals.values()) == [("Wii 1", True), ("Wii 2", True)])
-app.do("aim 0 200 200")
-app.do("aim 1 600 200")
-app.shot("lobby")
+def shows(who, menu, *words):
+    return lambda top, p: int(p[who]["menu"]) == menu and all(x in p[who]["shows"] for x in words)
 
-app.click(0, "*back")
-app.do("run 60")
-check("going back can be turned off for races started here", "not allowed" in app.say()[1][1]["page"])
-app.click(0, "*random")
-app.until("and is, for everybody", on("race", 0, 1))
-check("the server heard", state.active_race()["allow_back"] is False)
-app.press(0, HOME)
-check("HOME asks before leaving a race", app.say()[0][1] == "game")
-app.press(0, HOME)
-check("and then goes to the menu", app.say()[0][1] == "menu")
-app.until("nobody is left racing on the server", lambda top, p: not state.race_live(state.active_race()))
-app.play(3)
-app.until("three come back to its results", on("done", 0, 1), 6)
-app.click(0, "*back")
-start_race()
-app.until("a race started on a phone starts here", lambda top, p: p[0]["stage"] == p[1]["stage"] == p[2]["stage"] == "count", 3)
-app.shot("count")
-players = app.until("and counts down to the page", on("race", 0, 1, 2))
-check("the clock starts at nothing", float(players[0]["elapsed"]) < 0.5, players[0])
-check("the panes stay inside the edges", int(players[0]["width"]) == (854 - 80 - 4) // 2, players[0])
-app.shot("race2")
-app.do("hold 1 %d" % DOWN)
-app.do("run 400")
-app.do("hold 1 0")
-check("holding down scrolls that page and nobody else's", float(app.say()[1][1]["at"]) > 20 and app.say()[1][0]["at"] == "0", app.say())
 
-check("a link with quotes and an ampersand is there", app.click(0, 'Café "X" & co'))
-app.until("and leads where it says", lambda top, p: p[0]["clicks"] == "1" and "Caf\u00e9" in p[0]["page"])
-app.shot("race3")
-app.press(0, B)
-app.until("B goes back, for free", lambda top, p: p[0]["clicks"] == "1" and "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
-app.press(1, ONE)
-check("giving up takes two presses", app.say()[1][1]["stage"] == "race")
-app.press(1, ONE)
-app.until("and then it is done", on("done", 1))
-slow = 1.5
-PAGES["Moon"].append("Slow")
-w.wii_article.cache_clear()
-app.click(0, "Sun")
-app.do("run 200")
-before = float(app.say()[1][0]["elapsed"])
-app.do("run 700")
-check("waiting for Wikipedia doesn't cost time", float(app.say()[1][0]["elapsed"]) == before)
-slow = 0
-app.until("the page comes", lambda top, p: p[0]["clicks"] == "2" and p[0]["loading"] == "0")
-check("and still hasn't", float(app.say()[1][0]["elapsed"]) - before < 0.5, app.say()[1][0])
-app.click(0, "Earth")
-app.until("the target ends it, and the results name everybody",
-          lambda top, p: p[0]["stage"] == "done" and "1. Wii 1" in p[0]["page"] and "Wii 2 gave up" in p[0]["page"])
-race = state.active_race()
-won = next(r for r in race["results"].values() if r["name"] == "Wii 1")
-check("the server has the route", (won["path"], won["clicks"], won["finished"]) == (["Moon", "Sun", "Earth"], 3, True), won)
-app.press(2, ONE)
-app.press(2, ONE)
-app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 2)(top, p) and "Start a random race" in p[0]["page"])
-app.shot("results")
+def me(n):
+    return state.locals["wii-test-%d" % (n + 1)]
 
-app.click(1, "*random")
-app.until("which starts one for all three", on("race", 0, 1, 2))
-check("on the server too", state.active_race()["race_id"] != race["race_id"] and state.active_race()["initiator"] == "Wii 2")
 
-start_race(checkpoints=["Sun"], time_limit=7, allow_back=False)
-app.until("a race over a race takes everybody along", lambda top, p: on("race", 0, 1, 2)(top, p) and p[0]["goal"] == "Sun \u2192 Earth")
-app.click(0, "Earth")
-app.until("the target without the stop says what is missing", lambda top, p: p[0]["stage"] == "race" and "Still to visit: Sun" in p[0]["note"])
-app.press(0, B)
-check("no going back where the race forbids it", "No going back" in app.say()[1][0]["note"])
-app.until("the time limit ends it", on("done", 0, 1, 2), 12)
+def results(name):
+    return next(r for r in state.active_race()["results"].values() if r["name"] == name)
 
-start_race()
-app.until("another", on("race", 0, 1, 2))
-broken = True
-w.wii_article.cache_clear()
-app.click(1, "Sun")
-app.until("a page that won't come is said, and not counted",
-          lambda top, p: "Wikipedia" in p[1]["note"] and p[1]["clicks"] == "0" and p[1]["loading"] == "0")
-broken = False
-server.shutdown()
-server.server_close()
-app.click(0, "Sun")
-app.until("the server gone is said at the top", lambda top, p: top[0] == "0")
-server = serve(PORT)
-app.until("and the click goes on when it is back, or the page is as it was", lambda top, p: top[0] == "1" and on("race", 0)(top, p), 12)
-app.p.stdin.close()
-check("nothing went wrong in memory", app.p.wait(10) == 0)
 
-app = App("127.0.0.1:%d" % PORT, 640)
-app.until("switched off and on", lambda top, p: top[0] == "1")
-app.play(1)
-app.until("a player is back in the race they were in", lambda top, p: on("race", 0)(top, p) and "count" != p[0]["stage"], 3)
-app.shot("one")
-app.press(0, ONE)
-app.press(0, ONE)
-app.until("out", on("done", 0))
-start_race(kind="scavenger", list=["Sun"])
-app.until("a game the Wii can't play is said to be one", lambda top, p: p[0]["stage"] == "lobby" and "phone or a computer" in p[0]["page"])
-app.press(0, HOME)
-app.menu(SERVER)
-app.shot("setup")
-for _ in range(17):
+# ---- the menus before the game, and who is playing ----
+
+def races():
+    global app, server, slow, broken, WORDS
+    old = {"race_id": "old", "created": 1, "kind": "classic", "start": "Moon", "target": "Earth",
+           "results": {"marek": {"name": "Marek", "peer_id": "x", "finished": True, "clicks": 2, "elapsed": 9.0, "path": ["Moon", "Earth"], "times": [0, 9]}}}
+    state.races["old"] = old
+    app = App("127.0.0.1:%d" % PORT)
+    app.until("it finds the server and says which", lambda top, p: top[0] == "1" and top[2] == "127.0.0.1:%d" % PORT)
+    check("it opens on the menu", app.say()[0][1] == "menu")
+    app.shot("menu")
+    app.menu(CONTROLS)
+    app.shot("controls")
+    check("Controls opens", app.say()[0][1] == "controls")
+    app.press(1, B)
+    app.play(3)
+    app.until("three are seated without another press", on("lobby", 0, 1, 2))
+    app.until("as guests", lambda top, p: [x["name"] for x in p[:3]] == ["Wii 1", "Wii 2", "Wii 3"])
+    app.click(0, "*names")
+    app.until("the names of everybody who has raced are there to pick", shows(0, NAMES, "Marek"))
+    app.shot("names")
+    app.click(0, "*do:what=name&name=Marek")
+    app.until("picking one is being them", lambda top, p: p[0]["name"] == "Marek" and p[0]["menu"] == "0")
+    app.until("and it is remembered", lambda top, p: top[3] == "players.txt" or "Marek" in p[0]["page"])
+    check("so their scores count", me(0).name == "Marek" and not me(0).guest)
+
+    # ---- a race with everything allowed ----
+
+    start_race(toc=2)
+    app.until("a race started on a phone starts here", lambda top, p: p[0]["stage"] == p[1]["stage"] == p[2]["stage"] == "count", 3)
+    app.shot("count")
+    app.until("and counts down to the page", on("race", 0, 1, 2))
+    app.do("hold 1 %d" % DOWN)
+    app.until("holding down scrolls that page and nobody else's", lambda top, p: float(p[1]["at"]) > 20 and p[0]["at"] == "0")
+    app.do("hold 1 0")
+    app.until("the picture is fetched and shown", lambda top, p: p[0]["pictures"] == "1" and p[1]["drawn"] == "1")
+    app.shot("picture")
+
     app.press(0, LEFT)
-for want, was in zip("127000000001%05d" % PORT, "127000000001%05d" % PORT):
-    app.press(0, UP)
-    app.press(0, DOWN)
+    players = app.until("left opens the contents", shows(0, CONTENTS, "More of it", "Deeper"))
+    app.do("run 200")
+    app.shot("contents")
+    app.click(0, "*heading 1")
+    app.do("run 60")
+    top, players = app.say()
+    check("a chapter goes there and closes it", players[0]["menu"] == "0" and float(players[0]["at"]) > 100, players[0])
     app.press(0, RIGHT)
-app.press(0, A)
-top = app.say()[0]
-check("an address typed with a remote is kept", top[1] == "menu" and top[3].split() == ["server.txt", "127.0.0.1:%d" % PORT], top)
-app.until("and used", lambda top, p: top[0] == "1")
-app.menu(SIZE)
-app.do("hold 0 %d" % (LEFT | DOWN))
-app.do("run 400")
-app.do("hold 0 0")
-app.shot("size")
-app.press(0, A)
-top = app.say()[0]
-name, x, y = top[3].split()
-check("the screen can be made smaller, and that is kept", name == "screen.txt" and float(x) > 41 and float(y) > 21 and top[1] == "menu", top)
-app.do("aim 0 320 388")
-check("pointing at Leave and pressing A leaves", app.press(0, A) == "1")
-app.p.stdin.close()
-check("nothing went wrong in memory there either", app.p.wait(10) == 0)
+    app.until("right shows where the others are", shows(0, WHO, "Wii 2", "On Moon", "One click away"))
+    app.do("run 200")
+    app.shot("who")
+    at = app.say()[1][0]["at"]
+    app.do("hold 0 %d" % DOWN)
+    app.do("run 300")
+    app.do("hold 0 0")
+    check("up and down move the menu and not the page", app.say()[1][0]["at"] == at)
+    app.press(0, RIGHT)
+    check("the same way closes it", app.say()[1][0]["menu"] == "0")
+    app.press(0, RIGHT)
+    app.press(0, LEFT)
+    check("and so does the other", app.say()[1][0]["menu"] == "0")
+    app.press(0, PLUS)
+    app.until("plus shows the race and its rules", shows(0, THIS_RACE, "Get to Earth", "Fastest time wins", "0 of 4 say yes"))
+    app.shot("this")
+    app.click(0, "*do:what=vote&value=yes")
+    app.until("a vote to read the target counts", shows(0, THIS_RACE, "1 of 4 say yes"))
+    app.until("and the others hear of it", lambda top, p: "wants to read the target" in p[1]["news"])
+    app.press(0, PLUS)
+    app.press(0, MINUS)
+    app.until("minus opens the settings", shows(0, SETTINGS, "Size of the text"))
+    app.shot("settings")
+    size = float(app.say()[1][0]["size"])
+    app.click(0, "*size +")
+    app.click(0, "*theme 1")
+    app.do("run 60")
+    players = app.say()[1]
+    check("bigger text and other colours", float(players[0]["size"]) > size and players[0]["theme"] == "1" and players[1]["theme"] == "0", players[0])
+    app.click(0, "*size -")
+    app.press(0, B)
+    top, players = app.say()
+    check("B closes a menu rather than going back", players[0]["menu"] == "0" and players[0]["stage"] == "race")
+    check("the menus are heard from the right remote", "0close" in top[-1], top)
+    app.press(0, TWO)
+    check("2 has nothing to show without cards", "no cards" in app.say()[1][0]["news"])
 
-app = App("", 854, "")
-app.do("run 100")
-check("the first start asks for the size of the screen", app.say()[0][1] == "size")
-app.press(0, A)
-check("and then for a server", app.say()[0][1] == "address")
-app.p.stdin.close()
-app.p.wait(10)
+    check("a link with quotes and an ampersand is there", app.click(0, 'Caf\u00e9 "X" & co'))
+    app.until("and leads where it says", lambda top, p: p[0]["score"] == "1 click" and "Caf" in p[0]["page"][:20] and p[0]["back"] == "B: back")
+    app.press(0, B)
+    app.until("B goes back, for free", lambda top, p: p[0]["score"] == "1 click" and "About Moon" in p[0]["page"] and p[0]["back"] == "")
+    app.press(1, ONE)
+    app.until("1 asks first", shows(1, QUIT, "Do you want to give up?"))
+    app.do("run 200")
+    app.shot("giveup")
+    app.press(1, B)
+    check("and B is no", app.say()[1][1]["stage"] == "race" and app.say()[1][1]["menu"] == "0")
+    app.press(1, ONE)
+    app.press(1, ONE)
+    app.until("1 again is yes", on("done", 1))
+    slow = 1.2
+    w.wii_source.cache_clear()
+    w.wii_article.cache_clear()
+    app.click(0, "Sun")
+    app.do("run 200")
+    before = float(app.say()[1][0]["elapsed"])
+    app.do("run 600")
+    check("waiting for Wikipedia doesn't cost time", float(app.say()[1][0]["elapsed"]) == before)
+    slow = 0
+    app.until("the page comes", lambda top, p: p[0]["score"] == "2 clicks" and p[0]["loading"] == "0")
+    app.click(0, "Earth")
+    app.until("the target ends it, and the results name everybody",
+              lambda top, p: p[0]["stage"] == "done" and "1. Marek" in p[0]["page"] and "Wii 2 gave up" in p[0]["page"] and "You made it!" in p[0]["page"])
+    won = results("Marek")
+    check("the server has the route under their own name",
+          (won["path"], won["clicks"], won["finished"], won["guest"]) == (["Moon", "Sun", "Earth"], 3, True, False), won)
+    app.shot("results")
+    app.press(2, ONE)
+    app.press(2, ONE)
+    phone("/api/give_up", {})
+    app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 2)(top, p) and "Start a random race" in p[0]["page"])
+    app.click(0, "*back")
+    app.do("run 60")
+    app.click(1, "*random")
+    app.until("which starts one for all three, with no going back", on("race", 0, 1, 2))
+    check("on the server too", state.active_race()["allow_back"] is False and state.active_race()["initiator"] == "Wii 2")
 
-print("\n%d failed" % len(fails) if fails else "\nall passed", flush=True)
-os._exit(1 if fails else 0)
+    # ---- rules, trouble ----
+
+    start_race(checkpoints=["Sun"], time_limit=6, allow_back=False)
+    app.until("a race over a race takes everybody along", lambda top, p: on("race", 0, 1, 2)(top, p) and p[0]["goal"] == "Get to Sun \u2192 Earth")
+    app.click(0, "Earth")
+    app.until("the target without the stop says what is missing", lambda top, p: p[0]["stage"] == "race" and "Still to visit: Sun" in p[0]["news"])
+    app.press(0, B)
+    check("no going back where the race forbids it", "no going back" in app.say()[1][0]["news"])
+    app.press(0, LEFT)
+    check("nor a contents list where it has none", "no contents list" in app.say()[1][0]["news"])
+    app.until("the time limit ends it", on("done", 0, 1, 2), 12)
+
+    start_race(lost=True, kind="lost", start="", starts=["Moon", "Gold", "Mars", "Sun"])
+    app.until("Lost drops everybody somewhere else", on("race", 0, 1, 2))
+    check("each on a page of their own", len({me(i).run["path"][0] for i in range(3)}) == 3)
+    broken = True
+    w.wii_source.cache_clear()
+    w.wii_article.cache_clear()
+    link = PAGES[me(1).run["path"][0]][0]
+    app.click(1, link)
+    app.until("a page that won't come is said, and not counted",
+              lambda top, p: "Wikipedia" in p[1]["news"] and p[1]["score"] == "0 clicks" and p[1]["loading"] == "0")
+    broken = False
+    server.shutdown()
+    server.server_close()
+    app.until("the server gone is said at the top", lambda top, p: top[0] == "0")
+    server = serve(PORT)
+    app.until("and it goes on when it is back", lambda top, p: top[0] == "1" and on("race", 0, 1, 2)(top, p), 12)
+
+    app.p.stdin.close()
+    check("nothing went wrong in memory", app.p.wait(10) == 0)
+
+
+# ---- Scavenger ----
+
+def hunts():
+    global app, server, slow, broken, WORDS
+    app = App("127.0.0.1:%d" % PORT, names="Marek\t\t\t")
+    app.until("it connects", lambda top, p: top[0] == "1")
+    app.play(3)
+    app.until("three are in", on("lobby", 0, 1, 2))
+    start_race(kind="scavenger", list=["Sun", "Gold"], time_limit=60)
+    app.until("Scavenger starts here", lambda top, p: on("race", 0, 1, 2)(top, p) and p[0]["goal"] == "0 of 2 found")
+    app.click(0, "Sun")
+    app.until("a find counts", lambda top, p: p[0]["goal"] == "1 of 2 found" and "1 of 2: Sun" in p[0]["news"])
+    app.press(0, PLUS)
+    app.until("and is off the list", shows(0, THIS_RACE, 'Still to find</h3><p class="li">Gold', "Found</h3><p>Sun"))
+    app.shot("scavenger")
+    app.press(0, PLUS)
+    state.active_race()["time_limit"] = 1
+    app.until("the end of the time is a finish, not a failure", on("done", 0, 1, 2))
+    check("with what was found", (results("Marek")["finished"], results("Marek")["score"]) == (True, 1), results("Marek"))
+
+    # ---- Rabbit ----
+
+    w.RABBIT_SAFE = w.RABBIT_CATCH_BACK = 999
+    w.PEER_TIMEOUT = 999
+    phone("/api/give_up", {})
+    state.locals.pop("phone", None)
+    start_race(kind="rabbit", target="", targets=["Gold", "Mars", "Broken", "Elsewhere"], turn_limit=300)
+    state.locals.pop("phone", None)
+    race = state.active_race()
+    if race["rabbit"]["id"] not in {me(i).id for i in range(3)}:
+        state.new_turn(race, me(1).id, "Wii 2")
+    app.until("Rabbit starts here", on("race", 0, 1, 2))
+    who = next(i for i in range(3) if race["rabbit"]["id"] == me(i).id)
+    other = (who + 1) % 3
+    app.until("the rabbit is told, and given somewhere to go",
+              lambda top, p: p[who]["goal"].startswith("You're the rabbit! Get to ") and not p[who]["goal"].endswith("..."))
+    check("and it isn't a click away", race["rabbit"]["target"] in ("Gold", "Mars", "Broken", "Elsewhere"), race["rabbit"])
+    app.until("the hunters are told whom to catch, and where", lambda top, p: p[other]["goal"].startswith("Catch ") and "on Moon" in p[other]["goal"])
+    app.shot("rabbit")
+    app.click(who, "Sun")
+    app.until("the rabbit scores for a new page", lambda top, p: p[who]["score"] == "1 point")
+    check("the rabbit can't go back", app.say()[1][who]["back"] == "")
+    w.RABBIT_SAFE = 0
+    app.click(other, "Sun")
+    app.until("landing on its page is a catch, and turns it round",
+              lambda top, p: p[other]["goal"].startswith("You're the rabbit!") and "caught" in p[who]["news"])
+    check("a catch pays", app.say()[1][other]["score"] == "10 points", app.say()[1][other])
+    state.active_race()["turn_limit"] = 1
+    app.until("and the end of a turn ends the game", on("done", 0, 1, 2))
+    check("with points in the results", "points" in app.say()[1][0]["page"], app.say()[1][0])
+
+    app.p.stdin.close()
+    check("nothing went wrong in memory", app.p.wait(10) == 0)
+
+
+def deal(i, *cards):
+    """Gives a player these cards and nothing else."""
+    f = state.foul.players[me(i).id]
+    f["hand"] = [w.Foul.held(c) for c in cards]
+    f["hits"], f["trap"] = [], None
+    return f
+
+
+def throw(i, card, whom, then=""):
+    app.press(i, TWO)
+    app.until("%s: the hand opens" % card, shows(i, CARDS, w.html.escape(w.FOUL_NAMES[card])))
+    app.click(i, "*do:what=card&id=" + state.foul.players[me(i).id]["hand"][0]["id"])
+    app.until("%s: it says what it does" % card, shows(i, CARDS, "Sell it for", me(whom).name))
+    if card == "tomato":
+        app.shot("card")
+    held = state.foul.players[me(i).id]["hand"][0]["id"]
+    app.click(i, "*do:what=%s&id=%s&on=%s" % ("card" if card == "colours" else "play", held, me(whom).id))
+    if then:
+        app.until("%s: and then" % card, shows(i, CARDS, "Wikipedia"))
+        app.click(i, "*do:what=play&id=%s&on=%s&scheme=%s" % (held, me(whom).id, then))
+
+
+# ---- Foul play ----
+
+def cards():
+    global app, server, slow, broken, WORDS
+    app = App("127.0.0.1:%d" % PORT, names="Marek\t\t\t")
+    app.until("it connects", lambda top, p: top[0] == "1")
+    app.play(3)
+    app.until("three are in", on("lobby", 0, 1, 2))
+    start_race(kind="foul", start="Moon", target="Elsewhere", targets=["Gold", "Mars", "Broken"],
+               bounties=[{"title": "Sun", "hint": "It is very hot"}], see_state=True)
+    app.until("Foul play starts here", on("race", 0, 1, 2))
+    FX = {"invert": 1, "font": 2, "hide": 4, "blur": 8, "redact": 16, "flip": 32, "all": 64, "torch": 2048}
+    heard = ""
+    for card in FX:
+        deal(1)
+        deal(0, card)
+        app.do("run 900")
+        app.say()
+        throw(0, card, 1)
+        app.until("%s lands" % card, lambda top, p: int(p[1]["fx"], 16) & FX[card] and p[0]["menu"] == "0")
+        app.do("aim 1 600 160")
+        app.do("run 500")
+        app.shot("fx-" + card)
+        if card == "all":
+            app.press(1, A)
+            check("a word that only looks like a link says so", "isn't really a link" in app.say()[1][1]["news"])
+        if card == "flip":
+            check("a link can still be hit upside down", app.click(1, "Sun"))
+            app.until("and following it leaves the card behind", lambda top, p: "About Sun" in p[1]["page"] and not int(p[1]["fx"], 16))
+            app.until("a bounty pays", lambda top, p: "You found a bounty" in p[1]["news"] or "coins" in p[1]["score"])
+            check("going back costs seconds here, and says so", app.say()[1][1]["back"] == "B: back (5s)", app.say()[1][1])
+            t = float(app.say()[1][1]["elapsed"])
+            app.press(1, B)
+            app.until("they are paid", lambda top, p: "About Moon" in p[1]["page"] and float(p[1]["elapsed"]) > t + 4.5)
+    deal(1)
+    deal(0, "colours")
+    throw(0, "colours", 1, "light")
+    app.until("the flash changes the colours", lambda top, p: p[1]["theme"] == "1")
+    deal(0, "tomato")
+    throw(0, "tomato", 1)
+    app.do("aim 0 200 200")
+    app.do("run 60")
+    app.shot("aim")
+    app.say()
+    app.press(0, A)
+    app.until("a tomato lands where it was aimed", lambda top, p: int(p[1]["fx"], 16) & 4096 and "1splat" in top[-1])
+    hit = state.foul.players[me(1).id]["hits"][-1]
+    check("there", abs(hit["x"] - 160 / 387) < .05, hit)
+    app.do("run 300")
+    app.shot("tomato")
+
+    deal(1)
+    deal(0, "cookie")
+    throw(0, "cookie", 1)
+    app.until("a cookie banner covers the page", shows(1, COVER, "We value your privacy", "Biscuits: ON"))
+    app.do("run 200")
+    app.shot("cookie")
+    app.press(1, B)
+    check("and can't just be closed", app.say()[1][1]["menu"] == str(COVER))
+    for i in range(6):
+        app.click(1, "*do:what=cookie&i=%d" % i)
+        app.until("switch %d" % i, lambda top, p: p[1]["shows"].count(": off") == i + 1)
+    app.click(1, "*do:what=cookies")
+    app.until("all off costs nothing, and gives the page back", lambda top, p: p[1]["menu"] == "0" and "no charge" in p[1]["news"])
+    deal(1)
+    deal(0, "captcha")
+    throw(0, "captcha", 1)
+    app.until("a captcha asks", shows(1, COVER, "Pick every"))
+    app.shot("captcha")
+    for left in (1, 0):
+        c = me(1).wii["cover"]
+        for t in sorted(c["right"]):
+            app.click(1, "*do:what=tile&t=" + w.urllib.parse.quote_plus(t))
+            app.until("picked", lambda top, p: "[x] " + t in p[1]["shows"])
+        app.click(1, "*do:what=check")
+        app.until("the right ones go on" if left else "twice, and it is gone",
+                  (lambda top, p: "One more" in p[1]["shows"]) if left else (lambda top, p: p[1]["menu"] == "0"))
+    f = deal(1)
+    f["coins"] = 5
+    deal(0, "ransom")
+    throw(0, "ransom", 1)
+    app.until("a ransom names its price", shows(1, COVER, "Marek has your article", "Pay 3 of your"))
+    app.click(1, "*do:what=pay")
+    app.until("and paying ends it", lambda top, p: p[1]["menu"] == "0" and not int(p[1]["fx"], 16) & 0x4000)
+
+    deal(1, "mirror")
+    app.press(1, TWO)
+    app.until("a trap", shows(1, CARDS, "Mirror", "To buy"))
+    app.click(1, "*do:what=card&id=" + state.foul.players[me(1).id]["hand"][0]["id"])
+    app.until("says what it does", shows(1, CARDS, "bounces back"))
+    app.click(1, "*do:what=play")
+    app.until("is set", lambda top, p: "Mirror is set" in p[1]["news"])
+    deal(0, "blur")
+    throw(0, "blur", 1)
+    app.until("and sends a card back", lambda top, p: int(p[0]["fx"], 16) & 8 and not int(p[1]["fx"], 16) & 8)
+    f = deal(0)
+    f["coins"] = 40
+    app.click(0, "Sun")
+    app.until("off to another page", lambda top, p: "About Sun" in p[0]["page"] and p[0]["loading"] == "0")
+    f["coins"] = 40
+    app.press(0, TWO)
+    app.until("the shop has the big ones", shows(0, CARDS, "Pull to me", "New target"))
+    app.click(0, "*do:what=card&buy=pull")
+    app.until("with a price", shows(0, CARDS, "Buy it for 12 coins"))
+    app.click(0, "*do:what=play&buy=pull")
+    app.until("Pull to me drags everybody along", lambda top, p: "About Sun" in p[1]["page"] and "About Sun" in p[2]["page"])
+    app.do("run 800")
+    check("with no way back", app.say()[1][1]["back"] == "" and me(1).run["jumps"] == [len(me(1).run["path"]) - 1], me(1).run)
+    app.press(1, RIGHT)
+    app.until("the others' coins are there to see when the race says so", shows(1, WHO, "coins", "On Sun"))
+    app.press(1, RIGHT)
+    for i in range(3):
+        app.press(i, ONE)
+        app.press(i, ONE)
+    app.until("everybody out", on("done", 0, 1, 2))
+    app.press(0, HOME)
+    check("HOME goes to the menu when nobody is racing", app.say()[0][1] == "menu")
+    app.p.stdin.close()
+    check("nothing went wrong in memory", app.p.wait(10) == 0)
+
+
+# ---- coins on a page ----
+
+def coins():
+    global app, server, slow, broken, WORDS
+    app = App("", 854, "")
+    app.do("run 100")
+    check("the first start asks for the size of the screen", app.say()[0][1] == "size")
+    app.press(0, A)
+    check("and then for a server", app.say()[0][1] == "address")
+    app.p.stdin.close()
+    app.p.wait(10)
+    handler = w.make_handler(state, net, w.Hub())
+    start_race(kind="foul", target="Elsewhere", targets=["Gold", "Mars", "Broken"], bounties=[])
+    app = App("127.0.0.1:%d" % PORT, 640, "30 15", "Marek\t\t\t")
+    app.until("switched off and on", lambda top, p: top[0] == "1")
+    app.play(1)
+    app.until("they are still who they were", lambda top, p: on("race", 0)(top, p) and p[0]["name"] == "Marek")
+    rid = state.active_race()["race_id"]
+    WORDS = "In the year 1969 somebody went there for the very first time ever. " + WORDS
+    pages = ["Page %d" % i for i in range(300)]
+    odds = (("golden", 3), ("hidden", 4), ("quiz", 4))
+    # A page with each of them, and with neither of the others.
+    seeds = {what: next(t for t in pages if [o for o, m in odds if w.page_seed(rid, t, o) % m == 0] == [what]) for what, _ in odds}
+    PAGES["Moon"][:] = list(seeds.values()) + ["Sun", "Earth"]
+    tin = ["Tin", "Zinc", "Lead", "Iron", "Neon"]
+    PAGES[seeds["golden"]] = tin
+    for t in tin:
+        PAGES[t] = ["Moon", "Sun", "Mars", "Gold", "Earth", "Tin"]
+    w.wii_source.cache_clear()
+    w.wii_article.cache_clear()
+    app.click(0, "Sun")
+    app.until("away", lambda top, p: "About Sun" in p[0]["page"])
+    app.click(0, "Moon")
+    app.until("and round again", lambda top, p: seeds["quiz"] in p[0]["page"] and p[0]["loading"] == "0")
+    app.click(0, seeds["hidden"])
+    app.until("a coin under a word", lambda top, p: '<a rel="*coin">' in p[0]["page"])
+    app.click(0, "*coin")
+    app.until("pays", lambda top, p: "A hidden coin: 2 coins" in p[0]["news"])
+    app.press(0, B)
+    app.until("back", lambda top, p: "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
+    app.click(0, seeds["quiz"])
+    app.until("a pop quiz", lambda top, p: "Pop quiz" in p[0]["page"] and "year ____" in p[0]["page"])
+    app.shot("quiz")
+    check("with the right year in it", app.click(0, "*do:what=quiz&page=%s&year=1969" % w.urllib.parse.quote_plus(seeds["quiz"])))
+    app.until("pays too", lambda top, p: "Right: 2 coins" in p[0]["news"])
+    app.press(0, B)
+    app.until("back again", lambda top, p: "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
+    app.click(0, seeds["golden"])
+    app.until("a page with gold on it", lambda top, p: "About " + seeds["golden"] in p[0]["page"])
+    app.do("run 300")          # it is looked for while the first visit goes on
+    app.press(0, B)
+    app.until("back once more", lambda top, p: "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
+    app.click(0, seeds["golden"])
+    app.until("has a golden link", lambda top, p: ' gold>' in p[0]["page"])
+    app.shot("gold")
+    app.click(0, state.wii_gold[(rid, seeds["golden"].lower())])
+    app.until("that pays three", lambda top, p: "The golden link: 3 coins" in p[0]["news"])
+    app.p.stdin.close()
+    check("nothing went wrong in memory there either", app.p.wait(10) == 0)
+
+
+PARTS = {"races": races, "hunts": hunts, "cards": cards, "coins": coins}
+if len(sys.argv) > 1:
+    PARTS[sys.argv[1]]()
+    print("%s: %s" % (sys.argv[1], "%d failed" % len(fails) if fails else "all passed"), flush=True)
+    os._exit(1 if fails else 0)

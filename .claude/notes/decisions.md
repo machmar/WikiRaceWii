@@ -36,18 +36,27 @@ own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
   answer it only has to ask where it is.
 - **Nothing waits on the network but a thread of its own.** Each player has one,
   and it lays the page out too, so no pointer stops while another player loads.
-- **Players are guests.** "Wii 1" is whoever holds that remote tonight, and a
-  name is a player here, so counting it would invent one.
+- **The menus are the server's too.** The players list, the rules, the cards, a
+  cookie banner: each is a page whose links ask for the next one (`wii_do`), and
+  the app only knows how to show a page and follow a link. A new card needs words
+  on the server and, only if it does something to the screen, a bit in the app.
+- **A remote is a guest until it is given a name,** out of those who have a score
+  here. "Wii 1" is whoever holds it tonight, so counting it would invent a player.
+  A new name still has to be typed on a phone.
+- **Left and Right are the side menus, not a jump of a screenful,** as on a phone,
+  and either closes what is open. + is about the race, - about this player.
+- **A remote only makes its own player's sounds.** Made by `make_data.py`, not
+  recorded, so there is nobody to ask. A speaker that small has no bass.
+- **Strange font keeps the lines where they were.** Each word is squeezed into the
+  room it had, because laying a long page out again takes longer than a frame.
+- **A Captcha is in words,** because the letters it carries have no emoji.
 - **Televisions hide different amounts of the picture,** and one guess at it put
   the panes off the screen. So Screen size is a setting, asked for on the first
   start, and the menus keep to the middle where every television shows them.
 - **The number of players is chosen, not noticed.** At first any remote that
   pressed A got a pane, and the screen changed shape as people joined.
-- **Left out:** Scavenger, Rabbit, the reveal vote, a contents list, pictures and
-  formulas. Wii players still count in the reveal vote and can't cast one, so it
-  can't pass while one of them is racing.
-- **Drawing is apart from the machine** (`ui.c` against `main.c`), so a frame
-  can be looked at on a computer.
+- **Left out:** find on page, formulas, animated pictures, replays, and starting
+  anything but a random race.
 
 ## Rules travel with the race
 

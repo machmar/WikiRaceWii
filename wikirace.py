@@ -2581,9 +2581,9 @@ class WiiText(HTMLParser):
                "mw-jump-link", "catlinks", "toc", "reference", "mw-cite-backlink", "mwe-math-element"}
     SEP = (None, " \u00b7 ")
 
-    def __init__(self, playable, tables):
+    def __init__(self, playable, tables, pictures=False):
         super().__init__(convert_charrefs=True)
-        self.playable = playable
+        self.playable, self.pictures = playable, pictures
         self.hide = self.CLUTTER if tables else self.CLUTTER | {"navbox", "vertical-navbox"}
         self.blocks, self.kind, self.runs = [], "p", []
         self.link, self.links = None, 0
@@ -2596,6 +2596,8 @@ class WiiText(HTMLParser):
         if tag in self.VOID:
             if tag == "br" and not self.skip:
                 self.runs.append((None, " "))
+            elif tag == "img" and self.pictures and not self.skip:
+                self.picture(dict(attrs))
             return
         attrs = dict(attrs)
         if self.skip or tag in ("style", "script") or \
@@ -2604,7 +2606,7 @@ class WiiText(HTMLParser):
             self.skip += 1
         elif tag in self.BLOCKS:
             self.flush()
-            self.kind = "li" if tag == "li" else tag if tag in ("h2", "h3") else "p"
+            self.kind = "li" if tag == "li" else tag if tag in ("h2", "h3", "h4") else "p"
             if tag == "table" and (self.box or {"infobox", "sidebar"} & set((attrs.get("class") or "").split())):
                 if not self.box:
                     self.box_at = len(self.blocks)
@@ -2638,6 +2640,22 @@ class WiiText(HTMLParser):
         if not self.skip:
             self.runs.append((self.link, data))
 
+    def picture(self, attrs):
+        """A picture on a line of its own. Flags and icons are left out: they are
+        too small to see and there are hundreds of them. So is a GIF, which is
+        nearly always one that should move."""
+        src = attrs.get("src") or ""
+        try:
+            wide, high = int(attrs.get("width") or 0), int(attrs.get("height") or 0)
+        except ValueError:
+            return
+        if src.startswith(("//upload.wikimedia.org/", "//thumb.wikimedia.org/")) and wide >= 60 and high >= 40 and \
+                not src.partition("?")[0].lower().endswith(".gif"):
+            kind = self.kind
+            self.flush()
+            self.kind = kind
+            self.blocks.append('<img rel="%s" w="%d" h="%d">' % (html.escape(src), wide, high))
+
     def flush(self):
         if self.runs and self.runs[-1] == self.SEP:
             self.runs.pop()
@@ -2657,28 +2675,130 @@ class WiiText(HTMLParser):
         self.runs, self.kind = [], "p"
 
 
-def wii_text(source, playable, tables):
-    parser = WiiText(playable, tables)
+def wii_text(source, playable, tables, pictures=False):
+    parser = WiiText(playable, tables, pictures)
     parser.feed(source)
     parser.close()
     parser.flush()
     return "".join(parser.blocks + parser.later)
 
 
-@lru_cache(maxsize=32)
-def wii_article(title, lang, tables, ban_hubs):
-    """An article's real title and its text. Kept, because four players on one
-    sofa start in the same place."""
+@lru_cache(maxsize=24)
+def wii_source(title, lang):
+    """A page as Wikipedia has it. Kept, because four players on one sofa start
+    in the same place, and the page somebody is on is asked about again."""
     page = ask_wikipedia(lang, action="parse", page=title, prop="text|links", redirects="1",
                          disableeditsection="1", disabletoc="1")
     if "error" in page:
         raise ValueError(page["error"].get("info") or "could not load that article")
-    page = page["parse"]
+    return page["parse"]
+
+
+@lru_cache(maxsize=32)
+def wii_article(title, lang, tables, ban_hubs, pictures=False):
+    """An article's real title and its text, under a race's rules."""
+    page = wii_source(title, lang)
     banned = hub_titles(lang) if ban_hubs else set()
     # Wikipedia says which links are articles, whatever a wiki calls its
     # other namespaces.
     playable = {x["title"] for x in page["links"] if x["ns"] == 0 and norm_name(x["title"]) not in banned}
-    return page["title"], wii_text(page["text"], playable, tables)
+    return page["title"], wii_text(page["text"], playable, tables, pictures)
+
+
+WII_LINK = re.compile(r'<a rel="([^"]*)"(?: gold)?>(.*?)</a>')
+
+
+def wii_links(title, rules):
+    """Where the links a player can see on a page lead, each once, in order."""
+    return list(dict.fromkeys(html.unescape(m[1]) for m in WII_LINK.finditer(wii_article(title, *rules)[1])))
+
+
+_near = {}                  # (page, target, rules) -> whether it links there, None while being looked up
+
+
+def wii_near(title, target, rules):
+    """Whether a page links to another, or None until that is known: finding out
+    can take Wikipedia a second, and nobody waits for it."""
+    key = (norm_name(title), norm_name(target), rules)
+    if key not in _near:
+        if len(_near) > 500:
+            _near.clear()
+        _near[key] = None
+
+        def look():
+            try:
+                _near[key] = key[1] in map(norm_name, wii_links(title, rules))
+            except (OSError, ValueError, KeyError):
+                _near.pop(key, None)
+        threading.Thread(target=look, daemon=True).start()
+    return _near.get(key)
+
+
+@lru_cache(maxsize=24)
+def wii_picture(path):
+    """A picture out of an article. The address can only lead to where
+    Wikipedia keeps them, whatever is asked for."""
+    if not re.fullmatch(r"//(upload|thumb)\.wikimedia\.org/[\x21-\x7e]+", path) or "@" in path or ".." in path:
+        raise ValueError("not one of Wikipedia's pictures")
+    req = urllib.request.Request("https:" + path, headers={"User-Agent": "WikiRace/1.0 (LAN game; Python urllib)"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        body = r.read(2_000_001)
+    if len(body) > 2_000_000:
+        raise ValueError("too big a picture")
+    return body
+
+
+def page_seed(race_id, title, salt):
+    """The number ui.html's pageSeed gives, so that a coin is on the same pages
+    for a Wii as for a phone."""
+    h = 2166136261
+    for unit in struct.iter_unpack("<H", f"{race_id}|{norm_name(title)}|{salt}".encode("utf-16-le")):
+        h = (h ^ unit[0]) * 16777619 & 0xffffffff
+    h = (h ^ h >> 15) * 2246822507 & 0xffffffff
+    return h ^ h >> 13
+
+
+# What a card's victim is told somebody did, and what each one says it does:
+# the words are ui.html's, but for those about a mouse or a finger.
+WII_DID = {
+    "colours": "changed your colours", "invert": "inverted your text", "font": "found you some new fonts",
+    "hide": "hid your links", "cookie": "sent you a cookie banner", "captcha": "wants to know if you're a person",
+    "blur": "blurred your page", "redact": "redacted your page", "flip": "turned your page upside down",
+    "all": "made everything look like a link", "torch": "turned your lights out", "tomato": "threw a tomato at you",
+    "ransom": "is holding your article to ransom",
+}
+WII_CARDS = {
+    "colours": "Switch somebody to another colour scheme. They can switch it back at once.",
+    "invert": "Every line looks selected.", "font": "Ten terrible fonts, changing every few words.",
+    "hide": "Links look like the text around them, but still work.",
+    "cookie": "Six switches. Every one left on costs them time.", "captcha": "Pick the right things. Twice.",
+    "blur": "Their page goes a bit blurry.", "redact": "A black bar over one word in three.",
+    "flip": "Their article is turned on its head.", "all": "Every word looks like a link. Most of them aren't.",
+    "torch": "Pitch black, except around where they point.", "tomato": "Aim it, throw it. It melts away over 40 seconds.",
+    "ransom": "They pay you 3 coins for their article, or wait 40 seconds.",
+    "bluff": "Until you click on, everyone else sees you one click from the target.",
+    "close": "Find out whether this page links to the target. Only you are told.",
+    "robin": "Whoever is richest drops to the average, and the others share the rest. Always held by the poorest player.",
+    "mirror": "The next card aimed at you bounces back. Lasts until you click on.",
+    "pickpocket": "The next card aimed at you lands in your hand instead. Lasts until you click on.",
+    "decoy": "The next card aimed at you hits somebody else. Lasts until you click on.",
+    "cloak": "For a minute you aren't on anybody's list, so nobody can pick you.",
+    "antidote": "Clears every card that is on you.",
+    "pull": "Everyone lands on the page you're on, with no way back.",
+    "stop": "Everyone else has to visit the page you're on before the target counts.",
+    "target": "The target changes for everyone. Once per race.",
+}
+WII_SCHEMES = {"light": "Light", "wiki": "Wikipedia", "dark": "Dark"}
+WII_COOKIES = ("Strictly necessary cookies", "Cookies that count the other cookies", "Sharing with our 1,482 partners",
+               "Remembering that you said no", "Cookies for looking at articles", "Biscuits")
+# A Captcha in words, because a television shows no emoji.
+WII_THINGS = {
+    "boat": ("sailing boat", "speedboat", "ship", "canoe", "ferry"), "bird": ("duck", "owl", "eagle", "penguin", "parrot"),
+    "fruit": ("apple", "banana", "grapes", "strawberry", "pear"),
+    "instrument": ("guitar", "trumpet", "violin", "drum", "saxophone"),
+    "ball": ("football", "basketball", "tennis ball", "volleyball", "golf ball"),
+    "hat": ("top hat", "sun hat", "cap", "graduation cap", "helmet"),
+}
 
 
 def make_handler(state, net, hub):
@@ -2848,6 +2968,12 @@ def make_handler(state, net, hub):
                 self._send(200, body, "text/html; charset=utf-8", cookies=jar, headers=headers)
             elif path == "/api/wii":
                 self._send(200, self.wii_state().encode("utf-8"), "text/plain; charset=utf-8")
+            elif path == "/api/wii/picture":
+                try:
+                    self._send(200, wii_picture(self.query().get("src", "")), "application/octet-stream")
+                except (OSError, ValueError) as e:
+                    log("picture for a Wii failed", e)
+                    self._send(404, b"no such picture", "text/plain")
             elif path == "/foul-fonts.css":
                 # Fetched only for a race with cards in it, and kept.
                 with open(os.path.join(HERE, "foul-fonts.css"), "rb") as f:
@@ -2901,7 +3027,9 @@ def make_handler(state, net, hub):
 
         # -- the Wii app ----------------------------------------------------
         # It is written in C, so it is told things a line at a time with tabs
-        # between, and the server keeps its players' routes for it.
+        # between, and the server keeps its players' routes for it. Its menus,
+        # its cards and what covers a page are written here too, as pages whose
+        # links ask for the next thing: a "*do:" link goes to wii_do.
 
         def query(self):
             return {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
@@ -2911,12 +3039,173 @@ def make_handler(state, net, hub):
             return "\t".join(re.sub(r"\s+", " ", str(f)) for f in fields) + "\n"
 
         @staticmethod
-        def wii_goal(race, route):
-            """What is still ahead: the stops not made yet, then the target."""
-            left = missing_checkpoints(race, route)
+        def wii_button(text, **ask):
+            return '<a rel="*do:%s">%s</a>' % (html.escape(urllib.parse.urlencode(ask)), html.escape(text))
+
+        @staticmethod
+        def wii_rules(race, pictures=False):
+            return (race.get("lang") or "en", bool(race.get("allow_tables")), bool(race.get("ban_hubs")), pictures)
+
+        @staticmethod
+        def wii_run(race, me):
+            return me.run if race and me and me.run and me.run.get("race_id") == race["race_id"] else {}
+
+        @staticmethod
+        def wii_memory(race, me):
+            """What this player has been told and is in the middle of, this race."""
+            kept = me.__dict__.get("wii")
+            if not kept or kept["race"] != race["race_id"]:
+                kept = me.wii = {"race": race["race_id"], "play": (race.get("plays") or [{"n": 0}])[-1]["n"],
+                                 "turns": len(race.get("turns") or []), "results": set(race["results"]),
+                                 "asked": False, "peek": bool(race.get("peek")), "target": race.get("target"),
+                                 "trail": [], "quiz": set(), "cover": {}}
+            return kept
+
+        def wii_foul(self, race, me):
+            """This player's side of the cards, if the race has any."""
+            f = state.foul
+            return f.players.get(me.id) if f and race and f.race is race and me else None
+
+        def wii_clock(self, race):
+            """How long a rabbit game has gone on, and when this turn ends."""
+            ran = sum(t["secs"] for t in race["turns"])
+            ends = ran + race["turn_limit"]
+            if race.get("time_limit"):
+                ends = min(ends, race["time_limit"])
+            return ran + state.turn_secs(), ends
+
+        def wii_goal(self, race, me, run):
+            """What this player is after."""
+            if race.get("list"):
+                return "%d of %d found" % (len(run.get("found") or []), len(race["list"]))
+            if race["kind"] == "rabbit":
+                r = race.get("rabbit")
+                if not r:
+                    return "The game is over"
+                if r["id"] == me.id:
+                    return "You're the rabbit! Get to " + (r["target"] or "...")
+                wait = state.catch_wait(race, me.id)
+                at = next((p for p in state.everyone(race) if p["id"] == r["id"]), {}).get("article")
+                return "Catch %s%s%s%s" % (r["name"], ", on " + at if at else "",
+                                           ", heading for " + r["target"] if race.get("show_target") and r["target"] else "",
+                                           " (safe for %ds)" % (wait + 1) if wait > 0 else "")
+            left = missing_checkpoints(race, run.get("path"))
             stops = ["%d. %s" % (slot, c) if slot else c
                      for c, slot in zip(race_checkpoints(race), checkpoint_slots(race)) if c in left]
-            return " \u2192 ".join(stops + [race.get("target") or ""])
+            stop, f = race.get("stop"), self.wii_foul(race, me)
+            if stop and f and not f["made"]:
+                stops.append(stop["page"])
+            return "Get to " + " \u2192 ".join(stops + [race.get("target") or ""])
+
+        def wii_score(self, race, me, run):
+            clicks = run.get("clicks") or 0
+            if race["kind"] == "rabbit":
+                n = (rabbit_scores(race).get(me.id) or {"points": 0})["points"]
+                return "%d point%s" % (n, "" if n == 1 else "s")
+            f = self.wii_foul(race, me)
+            return ("%d coin%s, " % (f["coins"], "" if f["coins"] == 1 else "s") if f else "") + \
+                "%d click%s" % (clicks, "" if clicks == 1 else "s")
+
+        def wii_back(self, race, me, run):
+            """What B does right now, or nothing if it does nothing."""
+            trail = self.wii_memory(race, me)["trail"] if race["kind"] == "rabbit" else run.get("path") or []
+            if race.get("allow_back") is False or len(trail) < 2 or run.get("done"):
+                return ""
+            if race["kind"] == "rabbit" and (race.get("rabbit") or {}).get("id") == me.id:
+                return ""
+            if race["kind"] == "foul":
+                if len(trail) - (run.get("jumps") or [0])[-1] < 2:
+                    return ""
+                return "B: back (%ds)" % (5 * 2 ** (run.get("backs") or 0))
+            return "B: back"
+
+        def wii_brief(self, race, me):
+            """What the countdown says."""
+            r = race.get("rabbit")
+            if r:
+                return "You're the rabbit. Run!" if r["id"] == me.id else r["name"] + " is the rabbit. Catch them!"
+            back = "No going back in this race" if race.get("allow_back") is False else \
+                "Going back costs you seconds" if race["kind"] == "foul" else "B goes back a page"
+            if race.get("list"):
+                return "%d articles to find, in any order. %s" % (len(race["list"]), back)
+            return ("Everyone starts somewhere different. " if race.get("lost") else "") + back
+
+        def wii_results(self, race):
+            """How everyone did, as a page."""
+            paid = race_scoring(race)["players"]
+            rows = []
+            for i, r in enumerate(rank_finishers(race)):
+                name, clicks = r.get("name", "?"), r.get("clicks", 0)
+                did = ["%d found" % r["score"]] if race.get("list") else \
+                    ["%d points, %d caught" % (r.get("score", 0), r.get("catches", 0))] if race["kind"] == "rabbit" else \
+                    ["%d:%02d" % divmod(int(r.get("elapsed") or 0), 60)]
+                if race["kind"] != "rabbit":
+                    did.append("%d click%s" % (clicks, "" if clicks == 1 else "s"))
+                if name in paid:
+                    did.append("+%d" % paid[name]["points"])
+                rows.append("%d. %s \u00b7 %s" % (i + 1, name, " \u00b7 ".join(did)))
+            rows += [r.get("name", "?") + " gave up" for r in race["results"].values() if not r.get("finished")]
+            return "".join("<p>%s</p>" % html.escape(r) for r in rows)
+
+        def wii_news(self, race, me, run):
+            """What has happened since this player was last told: (sound, words)."""
+            kept, out = self.wii_memory(race, me), []
+            coins = lambda n: "%d coin%s" % (n, "" if n == 1 else "s")
+            for play in race.get("plays") or []:
+                if play["n"] <= kept["play"]:
+                    continue
+                kept["play"] = play["n"]
+                how, card, by, mine = play["how"], play["card"], play["by"] == me.id, \
+                    next((v for v in play["on"] if v["id"] == me.id), None)
+                what = FOUL_NAMES.get(card, card)
+                if how == "told":
+                    out.append(("", play["by_name"] + " was bluffing"))
+                elif how == "bounty":
+                    out.append(("coin", "You found a bounty: 5 coins") if by else ("", play["by_name"] + " found a bounty"))
+                elif how == "paid" and mine:
+                    out.append(("coin", play["by_name"] + " paid you 3 coins"))
+                elif how != "played":
+                    continue
+                elif card == "stop":
+                    if not by:
+                        out.append(("alarm", f"{play['by_name']} put a stop at {play['page']}. You have to go there too"))
+                elif card == "target":
+                    out.append(("alarm", "New target: " + play["page"]))
+                elif card == "robin":
+                    if mine:
+                        out.append(("hit", "Robin Hood took %s from you" % coins(play["took"])))
+                    elif play["got"].get(me.id):
+                        out.append(("coin", "%s from Robin Hood" % coins(play["got"][me.id])))
+                elif any(v.get("to") == me.id for v in play["on"]):
+                    out.append(("", "A stray %s hit you" % what))         # what lands makes its own sound
+                elif mine:
+                    out.append({"hit": ("yank" if card == "pull" else "", play["by_name"] + " " + (
+                                    "pulled you to " + play["page"] if card == "pull" else WII_DID.get(card, "hit you"))),
+                                "mirror": ("glass", f"Your Mirror sent {play['by_name']}'s {what} back"),
+                                "pickpocket": ("coin", f"You pickpocketed {play['by_name']}'s {what}"),
+                                "decoy": ("whoosh", f"Your Decoy sent {play['by_name']}'s {what} to somebody else")}[mine["how"]])
+                elif by:
+                    said = [{"mirror": v["name"] + " had a Mirror, so it came back", "pickpocket": v["name"] + " pickpocketed it",
+                             "decoy": "It missed " + v["name"]}[v["how"]] for v in play["on"] if v["how"] != "hit"]
+                    if said:
+                        out.append(("glass", ". ".join(said)))
+            for turn in (race.get("turns") or [])[kept["turns"]:]:
+                r = race.get("rabbit")
+                out.append(("alarm", turn_line(turn) + ("" if not r else ". You're the rabbit now. Run!" if r["id"] == me.id
+                                                        else f". {r['name']} is the rabbit")))
+            kept["turns"] = len(race.get("turns") or [])
+            for key, r in race["results"].items():
+                if key not in kept["results"] and r.get("peer_id") != me.id and race["kind"] != "rabbit":
+                    out.append(("", f"{r['name']} {result_line(r)}"))
+            kept["results"] = set(race["results"])
+            asked = any(v == "yes" for _, _, v in state.peek_participants(race)) and not race.get("peek")
+            if asked and not kept["asked"] and me.peek_vote != "yes":
+                out.append(("alarm", "Somebody wants to read the target page. Press + to vote"))
+            kept["asked"] = asked
+            if race.get("peek") and not kept["peek"]:
+                out.append(("coin", "Everyone agreed. Press + to read the target page"))
+            kept["peek"] = bool(race.get("peek"))
+            return out if run and not run.get("done") else []
 
         def wii_state(self):
             """The race, and how each of a Wii's players stands in it."""
@@ -2924,88 +3213,612 @@ def make_handler(state, net, hub):
             with state.lock:
                 race = state.active_race()
                 out = self.wii_line("room", state.room)
-                # Asking takes a seat, and somebody seated in a game the Wii
-                # can't play would keep it from ever being over.
-                playable = not race or not no_target(race)
-                players = [state.player(s) if playable else None for s in seats]
+                players = [state.player(s) for s in seats]
                 out += self.wii_line("here", ", ".join(p["name"] for p in state.everyone(race)))
                 if race is None:
-                    return out
+                    return out + "".join(self.wii_line("seat", sid, "none", 0, -1, 0, "", "", "", me.name, int(me.guest))
+                                         for sid, me in zip(seats, players))
+                rabbit = race["kind"] == "rabbit"
                 out += self.wii_line("now", race_line(race).replace("a race: ", "", 1).replace("->", "\u2192"))
-                out += self.wii_line("race", race["race_id"], int(playable), int(state.race_live(race)),
-                                     int(race.get("allow_back", True)), race.get("time_limit") or 0)
-                out += self.wii_line("start", "Lost: everyone starts somewhere different" if race.get("lost")
-                                     else race.get("start") or "")
-                finishers = rank_finishers(race)
-                rows = ["%d. %s \u00b7 %d:%02d \u00b7 %d click%s" % (
-                    i + 1, r.get("name", "?"), *divmod(int(r.get("elapsed") or 0), 60),
-                    r.get("clicks", 0), "" if r.get("clicks") == 1 else "s") for i, r in enumerate(finishers)]
-                rows += [r.get("name", "?") + " gave up" for r in race["results"].values() if not r.get("finished")]
-                out += self.wii_line("results", "".join("<p>%s</p>" % html.escape(r) for r in rows))
+                out += self.wii_line("race", race["race_id"], int(state.race_live(race)), race.get("kind") or "",
+                                     race.get("toc") or 0)
+                out += self.wii_line("start", "Lost" if race.get("lost") else race.get("start") or "")
+                out += self.wii_line("results", self.wii_results(race))
+                clock, ends = self.wii_clock(race) if rabbit and not race.get("over") else (-1, 0 if rabbit else race.get("time_limit") or 0)
                 for sid, me in zip(seats, players):
-                    run = me.run if me and me.run and me.run.get("race_id") == race["race_id"] else {}
+                    run = self.wii_run(race, me)
                     phase = "late" if run.get("late") else "done" if run.get("done") else \
                         "racing" if run.get("path") else "new"
-                    out += self.wii_line("seat", sid, phase, run.get("elapsed") or 0, self.wii_goal(race, run.get("path")))
+                    if rabbit and race.get("over") and phase == "new":
+                        phase = "late"
+                    out += self.wii_line("seat", sid, phase, run.get("elapsed") or 0, round(clock, 1), ends,
+                                         self.wii_score(race, me, run), self.wii_back(race, me, run),
+                                         self.wii_goal(race, me, run), me.name, int(me.guest))
+                    out += self.wii_line("brief", self.wii_brief(race, me))
+                    for sound, words in self.wii_news(race, me, run):
+                        out += self.wii_line("news", sound, words)
+                    f = self.wii_foul(race, me)
+                    if f and phase == "racing":
+                        for h in f["hits"]:
+                            out += self.wii_line("hit", h["id"], h["card"], round(h["until"] - now(), 1) if h["until"] else 0,
+                                                 h.get("scheme", ""), h.get("x", 0), h.get("y", 0))
+                        if f["pulled"] and f["pulled"]["n"] > (run.get("pulled") or 0):
+                            out += self.wii_line("pull", f["pulled"]["n"])
+                    if rabbit and phase == "racing":
+                        self.wii_pick_goal(race, me, run)
                 return out
+
+        def wii_pick_goal(self, race, me, run):
+            """The first of the rabbit's three that isn't a click away, or it would
+            be no run at all. Left to the server's clock while nobody knows."""
+            r = race.get("rabbit")
+            if not r or r["id"] != me.id or r["target"] or not run.get("article"):
+                return
+            near = [wii_near(run["article"], t, self.wii_rules(race)) for t in r["choices"]]
+            known = near.index(False) if False in near else 0 if None not in near else -1
+            if known >= 0 and None not in near[:known]:
+                run["goal"] = {"turn": r["turn"], "title": r["choices"][known]}
+
+        # -- moving ---------------------------------------------------------
 
         def wii_go(self):
             """Take a player to a page and hand it back, all in one question: the
-            start, a link, back a page, or the same page again.
+            start, a link, back a page, where somebody pulled them, or the same
+            page again.
 
             The answer is a line saying how it went, a line with the title, and
             the article. The move only counts once the page is here."""
             q = self.query()
-            how = q.get("how", "")
+            how, fine, wait = q.get("how", ""), 0, 0
             with state.lock:
                 me, race = state.player(self.session_id()), state.active_race()
-                if not race or no_target(race) or race["race_id"] != q.get("race"):
+                if not race or race["race_id"] != q.get("race"):
                     return self.wii_line("error", "That race is over")
-                run = me.run if me.run and me.run.get("race_id") == race["race_id"] else {}
+                run, kept = self.wii_run(race, me), self.wii_memory(race, me)
                 route, times, clicks = list(run.get("path") or []), list(run.get("times") or []), run.get("clicks") or 0
-                rules = (race.get("lang") or "en", bool(race.get("allow_tables")), bool(race.get("ban_hubs")))
-            if run.get("done"):
-                return self.wii_line("error", "You are out of this race")
-            if route and how in ("start", "again"):
-                how, title = "again", run.get("article") or route[-1]
-            elif how == "start":
+                backs, jumps, pulled = run.get("backs") or 0, list(run.get("jumps") or []), run.get("pulled") or 0
+                rules, f, rabbit = self.wii_rules(race, q.get("pictures") == "1"), self.wii_foul(race, me), race["kind"] == "rabbit"
+                trail = kept["trail"] if rabbit else route
+                may_back = self.wii_back(race, me, run)
+                if run.get("done"):
+                    return self.wii_line("error", "You are out of this race")
+                if route and how in ("start", "again"):
+                    how, title = "again", run.get("article") or route[-1]
+                elif how == "start":
+                    title = None
+                elif how == "click" and route and q.get("title"):
+                    title = q["title"]
+                elif how == "back" and may_back:
+                    title = trail[-2]
+                elif how == "pull" and f and f["pulled"] and f["pulled"]["n"] > pulled:
+                    title, pulled = f["pulled"]["page"], f["pulled"]["n"]
+                else:
+                    return self.wii_line("error", "That can't be done now")
+            if title is None:
                 begin = self.act_start_page({}, me)
                 if not begin["ok"]:
                     return self.wii_line("error", "%s is already racing" % begin.get("name", me.name))
                 title = begin["start"]
-            elif how == "click" and route and q.get("title"):
-                title = q["title"]
-            elif how == "back" and len(route) > 1 and race.get("allow_back", True):
-                title = route[-2]
-            else:
-                return self.wii_line("error", "That can't be done now")
             try:
                 elapsed = round(max(0.0, float(q.get("elapsed") or 0)), 1)
                 title, text = wii_article(title, *rules)
             except (OSError, ValueError, KeyError) as e:
                 log("article for a Wii failed", ascii(title), e)
                 return self.wii_line("error", "Wikipedia didn't give us that page")
+            if rabbit:
+                with state.lock:
+                    # One clock for everybody, or a catch would fall at two times.
+                    elapsed = round(self.wii_clock(race)[0], 1) if not race.get("over") else elapsed
+            if how == "back" and f:
+                fine = 5 * 2 ** backs
+                backs, elapsed = backs + 1, elapsed + fine
             if how == "start":
                 route, times, clicks = [title], [elapsed], 0
-            elif how == "click":
-                route, times, clicks = route + [title], times + [elapsed], clicks + 1
+                wait = (race.get("handicaps") or {}).get(norm_name(me.name), 0)
+            elif how in ("click", "pull") or how == "back" and rabbit:
+                # A rabbit game keeps every page, or the one somebody was caught
+                # on could be taken back out of the replay.
+                route, times = route + [title], times + [elapsed]
+                clicks += how == "click"
+                if how == "pull":
+                    jumps.append(len(route) - 1)
             elif how == "back":         # free, and it leaves the route, as in the browser
                 route, times = route[:-1], times[:-2] + [elapsed]
-            report = {"race_id": race["race_id"], "article": title, "path": route, "times": times,
-                      "clicks": clicks, "elapsed": elapsed}
+            if rabbit:
+                kept["trail"] = kept["trail"][:-1] if how == "back" else kept["trail"] + [title] if how != "again" else kept["trail"] or [title]
+            found, listed = [], {norm_name(t) for t in race.get("list") or []}
+            if how == "click" and norm_name(title) in listed:
+                found = [{"title": title, "t": elapsed}]
+            before = len(run.get("found") or [])
+            report = {"race_id": race["race_id"], "article": title, "path": route, "times": times, "clicks": clicks,
+                      "elapsed": elapsed, "found": found, "goal": run.get("goal"), "seen": (run.get("seen") or []) + [title],
+                      "backs": backs, "jumps": jumps, "pulled": pulled}
             said = self.act_progress(report, me) or {}
             if said.get("ok") is False:
                 return self.wii_line("error", "%s is already racing" % said["name"] if said.get("name") else said["error"])
-            word, note = "ok", ""
-            if norm_name(title) == norm_name(race.get("target")):
+            word, note = "ok", "Going back cost you %d seconds" % fine if fine else ""
+            with state.lock:
+                run = self.wii_run(race, me)
+            have, sound = len(run.get("found") or []), "page"
+            if have > before:
+                note, sound = "%d of %d: %s" % (have, len(race["list"]), title), "coin"
+            if f and how == "click":
+                left = route[-2]
+                if state.__dict__.get("wii_gold", {}).get((race["race_id"], norm_name(left))) == q["title"] and \
+                        self.act_foul({"do": "claim", "what": "golden", "page": left}, me)["ok"]:
+                    note, sound = "The golden link: 3 coins", "coin"
+            if have and have == len(race["list"]) or not no_target(race) and norm_name(title) == norm_name(race.get("target")):
                 said = self.act_finish(report, me)
                 if said["ok"]:
-                    word = "won"
+                    word, sound = "won", "win"
                 else:
                     note = "Still to visit: " + ", ".join(said["missing"]) if said.get("missing") else \
                         "Out of order: " + ", ".join(said["wrong"]) if said.get("wrong") else said["error"]
-            return self.wii_line(word, note, clicks, len(route), self.wii_goal(race, route)) + self.wii_line(title) + \
-                "<h1>%s</h1>" % html.escape(title) + text
+                    sound = "no"
+            with state.lock:
+                if f and word == "ok":
+                    text = self.wii_treasure(race, me, title, text, rules)
+                head = self.wii_line(word, note, fine, wait, self.wii_score(race, me, run), self.wii_back(race, me, run),
+                                     self.wii_goal(race, me, run), sound)
+            return head + self.wii_line(title) + "<h1>%s</h1>" % html.escape(title) + text
+
+        def wii_treasure(self, race, me, title, text, rules):
+            """The coins of Foul play on a page: a golden link, a word with a coin
+            under it, and a question. Which pages have one is the same for
+            everybody; where the hidden coin is can differ from a phone, because
+            the words are cut up differently."""
+            rid, f, kept = race["race_id"], self.wii_foul(race, me), self.wii_memory(race, me)
+            fresh = lambda what: f"{what}|{norm_name(title)}" not in f["claims"]
+            seed = lambda salt: page_seed(rid, title, salt)
+            if seed("golden") % 3 == 0 and fresh("golden"):
+                gold = self.wii_golden(race, title, rules)
+                if gold:
+                    text = text.replace('<a rel="%s">' % html.escape(gold), '<a rel="%s" gold>' % html.escape(gold), 1)
+            if seed("hidden") % 4 == 0 and fresh("hidden"):
+                spots = [m for block in re.finditer(r"<p[^>]*>(.*?)</p>", text)
+                         for m in re.finditer(r"(?<![\w&#;])[^\W\d_]{4,}(?![\w;])", WII_LINK.sub(lambda a: " " * len(a[0]), block[1]))
+                         for m in [(block.start(1) + m.start(), block.start(1) + m.end())]]
+                if spots:
+                    a, b = spots[seed("where") % len(spots)]
+                    text = text[:a] + '<a rel="*coin">' + text[a:b] + "</a>" + text[b:]
+            if seed("quiz") % 4 == 0 and fresh("quiz") and norm_name(title) not in kept["quiz"]:
+                text = self.wii_quiz(title, text, seed) + text
+            return text
+
+        def wii_golden(self, race, title, rules):
+            """The shortest, dullest article the page links to, but one with a way
+            out, or it would be a trap and not a gamble."""
+            key = (race["race_id"], norm_name(title))
+            cache = state.__dict__.setdefault("wii_gold", {})
+            if key in cache:
+                return cache[key]
+            links = [t for t in wii_links(title, rules) if norm_name(t) not in (norm_name(race["target"]), norm_name(title))]
+            some = sorted(links, key=lambda t: page_seed(race["race_id"], t, title))[:40]
+            if len(some) < 3:
+                return None
+            if len(cache) > 300:
+                cache.clear()
+            cache[key] = None
+
+            def look():
+                try:
+                    d = ask_wikipedia(rules[0], action="query", titles="|".join(some), prop="info", redirects="1")["query"]
+                    real = {r["to"]: r["from"] for r in d.get("normalized", []) + d.get("redirects", [])}
+                    pages = sorted((p for p in d["pages"] if not p.get("missing") and
+                                    norm_name(p["title"]) != norm_name(race["target"])), key=lambda p: p.get("length", 0))
+                    for page in pages[:4]:
+                        name = page["title"] if page["title"] in some else real.get(page["title"])
+                        if name in some and len(wii_links(page["title"], rules)) >= 5:
+                            cache[key] = name
+                            return
+                except (OSError, ValueError, KeyError):
+                    cache.pop(key, None)
+            # Asked while the lock is held, so not waited for: the first player
+            # on a page may miss its gold, and going there again finds it.
+            threading.Thread(target=look, daemon=True).start()
+            return None
+
+        def wii_quiz(self, title, text, seed):
+            """A sentence of the article with its year taken out."""
+            year = r"\b(1\d{3}|20[0-2]\d)\b"
+            lines = []
+            for block in re.findall(r"<p>(.*?)</p>", text):
+                plain = html.unescape(re.sub(r"<[^>]+>", "", block))
+                lines += [t.strip() for t in re.findall(r".+?[.!?](?=\s|$)", plain)]
+            lines = [t for t in lines if 45 < len(t) < 190 and len(re.findall(year, t)) == 1]
+            if not lines:
+                return ""
+            line = lines[seed("line") % len(lines)]
+            right, years, i = int(re.search(year, line)[0]), set(), 1
+            years.add(right)
+            while len(years) < 4:
+                y = right + seed("y%d" % i) % (81 if right < 1800 else 31) - (40 if right < 1800 else 15)
+                if y <= time.localtime().tm_year:
+                    years.add(y)
+                i += 1
+            return "<h3>Pop quiz, for 2 coins</h3><p>%s</p><p>%s</p>" % (
+                html.escape(line.replace(str(right), "____")), " \u00b7 ".join(
+                    self.wii_button(str(y), what="quiz", page=title, year=y, right=page_seed(right, title, "q")) for y in sorted(years)))
+
+        # -- menus and cards --------------------------------------------------
+
+        def wii_do(self):
+            """One press in a menu. The answer is a line - how it went, what to
+            say, seconds it cost and a sound - and the page to show next; without
+            one the menu closes."""
+            q = self.query()
+            with state.lock:
+                me, race = state.player(self.session_id()), state.active_race()
+            page = getattr(self, "wii_do_" + re.sub(r"\W", "", q.get("what", "")), None)
+            if page is None:
+                return self.wii_line("error", "There's no such thing", 0, "no")
+            said = page(q, me, race)
+            word, note, fine, sound, text = (list(said) + ["", "", 0, "", ""][len(said):]) if isinstance(said, tuple) else ("ok", "", 0, "", said)
+            return self.wii_line(word, note, fine, sound) + text
+
+        def wii_do_names(self, q, me, race):
+            """Who is holding this remote: anybody who has raced here before."""
+            with state.lock:
+                taken = {norm_name(p.name) for p in state.locals.values() if p is not me and p.alive()}
+                rows = [r for r in state.leaderboard() if norm_name(r["name"]) not in taken]
+                # And whoever chose a name today but hasn't raced yet.
+                known = taken | {norm_name(r["name"]) for r in rows}
+                for p in state.away.values():
+                    if p.named and not p.guest and norm_name(p.name) not in known:
+                        known.add(norm_name(p.name))
+                        rows.append({"name": p.name, "points": 0})
+            b = self.wii_button
+            return "<h1>Who is this?</h1><p>%s</p>" % b("A guest, nothing is kept", what="name", guest=1, name=q.get("as", "Wii")) + \
+                "".join("<p>%s \u00b7 %d points</p>" % (b(r["name"], what="name", name=r["name"]), r["points"]) for r in rows) + \
+                ("" if rows else "<p>Nobody has a score here yet. Give yourself one on a phone, close it, and it will be on this list in a minute.</p>")
+
+        def wii_do_name(self, q, me, race):
+            guest = q.get("guest") == "1"
+            said = self.act_name({"name": q.get("name"), "guest": guest}, me)
+            if said["ok"]:
+                return "named", "", 0, "yes"
+            if q.get("join"):
+                # Somebody else is racing under it. They still get to play.
+                self.act_name({"name": q["join"], "guest": True}, me)
+            return "error", "%s is racing right now, somewhere else" % said.get("name", "That name"), 0, "no"
+
+        def wii_do_random(self, q, me, race):
+            self.act_start_race({"kind": "classic", "start": q.get("start"), "target": q.get("target"), "lang": "en",
+                                 "allow_back": q.get("back") != "0"}, me)
+            return "ok", "", 0, "yes"
+
+        def wii_do_timeup(self, q, me, race):
+            """The clock ran out: that is how a scavenger hunt is meant to end, and
+            how any other race is lost."""
+            body = {"race_id": q.get("race"), "elapsed": float(q.get("elapsed") or 0)}
+            if race and race.get("list"):
+                self.act_finish(dict(body, elapsed=max(body["elapsed"], race["time_limit"])), me)
+            else:
+                self.act_give_up(body, me)
+            return "ok", "Time's up", 0, "alarm"
+
+        def wii_do_quit(self, q, me, race):
+            self.act_give_up({"race_id": q.get("race"), "elapsed": float(q.get("elapsed") or 0)}, me)
+            return "ok", ""
+
+        def wii_do_view(self, q, me, race):
+            self.act_view({"race_id": q.get("race"), "theme": q.get("theme"), "w": int(q.get("w") or 0), "h": int(q.get("h") or 0)}, me)
+            f = self.wii_foul(race, me)
+            for h in list(f["hits"]) if f else []:
+                if h["card"] == "colours" and h.get("scheme") != q.get("theme"):
+                    self.act_foul({"do": "done", "id": h["id"]}, me)        # switched back
+            return "ok", ""
+
+        def wii_do_who(self, q, me, race):
+            """Everyone else: where they are and what is on them."""
+            with state.lock:
+                if not race:
+                    return "<h1>Players</h1><p>No race yet.</p>"
+                scores, out = rabbit_scores(race) if race["kind"] == "rabbit" else {}, "<h1>Players</h1>"
+                people = [p for p in state.everyone(race, but=self.session_id()) if p["in_this_race"] or p["out"]]
+                shown, near = race.get("show_positions") is not False, None
+                for p in people:
+                    done = p["finished"] or p["gave_up"]
+                    r = race.get("rabbit") or {}
+                    head = html.escape(p["name"]) + (" \u00b7 the rabbit" if r.get("id") == p["id"] else "")
+                    if p["finished"]:
+                        line = "Finished" if no_target(race) else "Got there in %d:%02d" % divmod(int(p["elapsed"] or 0), 60)
+                    elif p["gave_up"]:
+                        line = "Gave up"
+                    elif p.get("cloaked"):
+                        line = "Out of sight"
+                    elif not p["article"]:
+                        line = "About to start"
+                    else:
+                        line = "On " + p["article"] if shown or r.get("id") == p["id"] else "Racing"
+                        if not no_target(race) and (shown or race["kind"] == "foul"):
+                            near = wii_near(p["article"], race["target"], self.wii_rules(race))
+                            line += ". One click away!" if near else ""
+                    more = ["%d of %d found" % (p["found_n"], len(race["list"]))] if race.get("list") else \
+                        ["%d points" % scores.get(p["id"], {}).get("points", 0)] if race["kind"] == "rabbit" else \
+                        ["%d click%s" % (p["clicks"], "" if p["clicks"] == 1 else "s")]
+                    stops = race_checkpoints(race)
+                    if stops and race["kind"] != "foul":
+                        more.append("%d of %d stops" % (p["cp_done"], len(stops)))
+                    if p.get("coins") is not None:
+                        more.append("%d coins" % p["coins"])
+                    out += "<h3>%s</h3><p>%s</p><p>%s</p>" % (head, html.escape(line), html.escape(" \u00b7 ".join(more)))
+                    if p.get("hits"):
+                        out += "<p>On them: %s</p>" % ", ".join(FOUL_NAMES[h["card"]] for h in p["hits"])
+                    if p.get("hand"):
+                        out += "<p>Holding: %s</p>" % ", ".join(FOUL_NAMES[c] for c in p["hand"])
+                    if not done and not p["out"] and self.wii_gone(p["id"]):
+                        mine = me.id in (p.get("out_votes") or [])
+                        out += "<p>%s</p>" % self.wii_button(
+                            "They are still here after all" if mine else "They have left, don't wait", what="out", id=p["id"])
+                return out if people else out + "<p>Nobody else is in this race.</p>"
+
+        @staticmethod
+        def wii_gone(pid):
+            """Quiet for a while, and not just a Wii, which never keeps a line open."""
+            p = next((q for q in state.locals.values() if q.id == pid), None)
+            return bool(p) and now() - p.last_seen > 20
+
+        def wii_do_out(self, q, me, race):
+            said = self.act_vote_out({"id": q.get("id")}, me)
+            return self.wii_do_who(q, me, race) if said["ok"] else ("error", "They aren't racing", 0, "no")
+
+        def wii_do_race(self, q, me, race):
+            """The goal, what there is to find, the rules, and the vote on the target."""
+            b, e = self.wii_button, html.escape
+            with state.lock:
+                if not race:
+                    return "<h1>This race</h1><p>No race yet.</p>"
+                run, f, kind = self.wii_run(race, me), self.wii_foul(race, me), race["kind"]
+                out = "<h1>This race</h1><p>%s</p>" % e(self.wii_goal(race, me, run))
+                if race.get("list"):
+                    have = {norm_name(x["title"]) for x in run.get("found") or []}
+                    todo = [t for t in race["list"] if norm_name(t) not in have]
+                    out += "<h3>Still to find</h3>" + "".join('<p class="li">%s</p>' % e(t) for t in todo)
+                    if have:
+                        out += "<h3>Found</h3><p>%s</p>" % e(", ".join(t for t in race["list"] if t not in todo))
+                if f and state.foul.bounties:
+                    out += "<h3>Bounties, 5 coins each</h3>" + "".join('<p class="li">%s</p>' % e(
+                        x["hint"] + (" (%s found it)" % x["by"] if x["by"] else "")) for x in state.foul.bounties)
+                if not no_target(race) and race.get("allow_peek", True):
+                    out += "<h3>The target page</h3>"
+                    if race.get("peek"):
+                        out += "<p>%s</p>" % b("Read " + race["target"], what="target")
+                    else:
+                        people = state.peek_participants(race)
+                        yes = sum(v == "yes" for _, _, v in people)
+                        out += "<p>It opens for everyone to read if everyone agrees. %d of %d say yes.</p><p>%s</p>" % (
+                            yes, len(people), b("Take my yes back", what="vote", value="") if me.peek_vote == "yes" else
+                            b("Yes, open it", what="vote", value="yes") + " \u00b7 " + b("No", what="vote", value="no"))
+                stops, limit = race_checkpoints(race), race.get("time_limit")
+                rules = [
+                    race_line(race).replace("a race: ", "", 1).replace("->", "\u2192").capitalize() if race.get("lost") else "",
+                    "Most found wins" if race.get("list") else "Most points wins" if kind == "rabbit" else
+                    "Fewest clicks wins" if race.get("mode") == "clicks" else "Fastest time wins",
+                    "%d minutes at most" % round(limit / 60) if limit else "",
+                    "%d minutes for each rabbit" % round(race["turn_limit"] / 60) if kind == "rabbit" else "",
+                    "Via " + ", ".join(stops) + (" in the order asked for" if any(checkpoint_slots(race)) else "") if stops and kind != "foul" else "",
+                    "At most %d cards on one player" % race["card_limit"] if race.get("card_limit") else "",
+                    "The target was %s to begin with" % race["was"] if race.get("was") else "",
+                    "Hub pages are off-limits" if race.get("ban_hubs") else "",
+                    "Positions are hidden" if race.get("show_positions") is False else "",
+                    "No going back" if race.get("allow_back") is False else "Going back costs seconds" if kind == "foul" else "B goes back",
+                    "The tables at the foot of articles are in" if race.get("allow_tables") else ""]
+                return out + "<h3>Rules</h3>" + "".join('<p class="li">%s</p>' % e(r) for r in rules if r)
+
+        def wii_do_vote(self, q, me, race):
+            self.act_peek_vote({"value": q.get("value") or None}, me)
+            return self.wii_do_race(q, me, race)
+
+        def wii_do_target(self, q, me, race):
+            if not race or not race.get("peek"):
+                return "error", "It isn't open", 0, "no"
+            try:
+                title, text = wii_article(race["target"], *self.wii_rules(race))
+            except (OSError, ValueError, KeyError):
+                return "error", "Wikipedia didn't give us that page", 0, "no"
+            # To be read, not to be clicked.
+            return "<h1>%s</h1>" % html.escape(title) + WII_LINK.sub(lambda m: m[2], text)
+
+        def wii_hand(self, race, me):
+            """This player's cards as a browser gets them, or nothing."""
+            f = state.foul
+            return f.view(state.field(race), me.id) if f and race and f.race is race else None
+
+        def wii_do_cards(self, q, me, race):
+            b, e = self.wii_button, html.escape
+            with state.lock:
+                hand = self.wii_hand(race, me)
+            if not hand:
+                return "error", "There are no cards in this race", 0, "no"
+            coins = lambda n: "%d coin%s" % (n, "" if n == 1 else "s")
+            out = "<h1>Your cards \u00b7 %s</h1>" % coins(hand["coins"])
+            if hand["trap"]:
+                out += "<p>Your %s is set until you click on.</p>" % FOUL_NAMES[hand["trap"]]
+            if hand["cloak"]:
+                out += "<p>Nobody can see you for another %d seconds.</p>" % (hand["cloak"] + 1)
+            out += "".join('<p class="li">%s \u00b7 %s</p>' % (
+                b(FOUL_NAMES[h["card"]], what="card", id=h["id"]),
+                "stolen, for the whole table" if h.get("table") else "stolen" if h.get("stolen") else h["group"]) for h in hand["hand"])
+            out += "" if hand["hand"] else "<p>You have played them all.</p>"
+            out += "<h3>To buy</h3>" + "".join('<p class="li">%s \u00b7 %s</p>' % (
+                e(FOUL_NAMES[x["card"]]) if x.get("no") or x["price"] > hand["coins"] else b(FOUL_NAMES[x["card"]], what="card", buy=x["card"]),
+                e(coins(x["price"]) + (". " + x["no"] if x.get("no") else ""))) for x in hand["shop"])
+            return out
+
+        def wii_do_card(self, q, me, race):
+            """One card: what it does, and whom it can be played on."""
+            b, e = self.wii_button, html.escape
+            with state.lock:
+                hand = self.wii_hand(race, me)
+                people = [p for p in state.everyone(race, but=self.session_id()) if p["in_this_race"] and p["article"] and
+                          not p["finished"] and not p["gave_up"] and not p.get("cloaked")] if hand else []
+            held = next((h for h in hand["hand"] if h["id"] == q.get("id")), None) if hand else None
+            offer = next((x for x in hand["shop"] if x["card"] == q.get("buy")), None) if hand else None
+            if not held and not offer:
+                return self.wii_do_cards(q, me, race)
+            card = (held or offer)["card"]
+            out = "<h1>%s</h1><p>%s</p>" % (FOUL_NAMES[card], WII_CARDS[card])
+            if q.get("on") and card == "colours":
+                on = next((p for p in people if p["id"] == q["on"]), {})
+                out += "".join("<p>%s</p>" % b(name, what="play", id=held["id"], on=q["on"], scheme=k)
+                               for k, name in WII_SCHEMES.items() if k != (on.get("view") or {}).get("theme"))
+            elif offer:
+                out += "<p>%s</p>" % b("Buy it for %d coins" % offer["price"], what="play", buy=card)
+            elif FOUL_GROUP[card] in ("defence", "powerful") or card in ("bluff", "close", "robin"):
+                out += "<p>%s</p>" % b("Play it", what="play", id=held["id"])
+            else:
+                # A tomato is aimed with the pointer first, and a scheme picked.
+                ask = lambda on: dict(what="card" if card == "colours" else "play", id=held["id"], on=on, **({"aim": 1} if card == "tomato" else {}))
+                for p in people if not held.get("table") else []:
+                    no = (held.get("no") or {}).get(p["id"])
+                    out += "<p>%s</p>" % (e(no) if no else b(p["name"], **ask(p["id"])) + " \u00b7 on " + e(p["article"]))
+                if held.get("price") is not None:
+                    out += "<p>%s \u00b7 %s</p>" % (b("Everyone", **ask("all")) if held["price"] <= hand["coins"] else "Everyone",
+                                                   "%d coins" % held["price"] if held["price"] else "free")
+                out += "" if people or held.get("table") else "<p>Nobody to play it on right now.</p>"
+            if held and held.get("sells") is not None:
+                out += "<p>%s</p>" % b("Sell it for %d coin%s" % (held["sells"], "" if held["sells"] == 1 else "s"), what="sell", id=held["id"])
+            return out + "<p>%s</p>" % b("Back to the cards", what="cards")
+
+        def wii_do_sell(self, q, me, race):
+            said = self.act_foul({"do": "sell", "id": q.get("id")}, me)
+            return self.wii_do_cards(q, me, race) if said["ok"] else ("error", said["error"], 0, "no")
+
+        def wii_do_play(self, q, me, race):
+            with state.lock:
+                hand, run = self.wii_hand(race, me), self.wii_run(race, me)
+            if not hand:
+                return "error", "There are no cards in this race", 0, "no"
+            card = q.get("buy") or next((h["card"] for h in hand["hand"] if h["id"] == q.get("id")), "")
+            ask = {k: q[k] for k in ("id", "on", "scheme", "x", "y") if k in q}
+            ask.update({"do": "buy", "card": card} if q.get("buy") else {"do": "play"})
+            near, rules = None, self.wii_rules(race)
+            try:
+                if card == "close":
+                    near = norm_name(race["target"]) in map(norm_name, wii_links(run["article"], rules))
+                if card == "bluff":
+                    ask["page"] = self.wii_bluff(race, rules)
+            except (OSError, ValueError, KeyError):
+                return "error", "Wikipedia isn't answering, so you still have the card", 0, "no"
+            said = self.act_foul(ask, me)
+            if not said["ok"]:
+                return "error", said["error"], 0, "no"
+            name = FOUL_NAMES.get(card, "It")
+            note = name + " is in your hand" if q.get("buy") and FOUL_GROUP[card] == "defence" else \
+                ("Yes: this page links to " if near else "No: this page doesn't link to ") + race["target"] if card == "close" else \
+                f"Everyone thinks you're on {ask['page']}, until you click on" if card == "bluff" else \
+                name + " is set until you click on" if card in FOUL_TRAPS else \
+                name + ": nobody can see you for a minute" if card == "cloak" else "All clear" if card == "antidote" else ""
+            return "ok", note, 0, "throw" if card in WII_DID else "yes"
+
+        def wii_bluff(self, race, rules):
+            """An article that really does link to the target, checked the way "one
+            click away" is, so the others' screens agree."""
+            d = ask_wikipedia(rules[0], action="query", titles=race["target"], prop="linkshere", lhnamespace="0",
+                              lhshow="!redirect", lhlimit="100")
+            some = [x["title"] for p in d["query"]["pages"] for x in p.get("linkshere", [])]
+            random.shuffle(some)
+            for title in some[:6]:
+                if norm_name(race["target"]) in map(norm_name, wii_links(title, rules)):
+                    return title
+            raise ValueError("no page to bluff with")
+
+        def wii_do_coin(self, q, me, race):
+            """The coin under a word."""
+            said = self.act_foul({"do": "claim", "what": "hidden", "page": self.wii_run(race, me).get("article")}, me)
+            return ("ok", "A hidden coin: 2 coins", 0, "coin") if said["ok"] else ("error", said["error"], 0, "")
+
+        def wii_do_quiz(self, q, me, race):
+            if not race:
+                return "error", "That race is over", 0, "no"
+            kept, key = self.wii_memory(race, me), norm_name(q.get("page"))
+            if key in kept["quiz"]:
+                return "error", "You've had that one", 0, "no"
+            kept["quiz"].add(key)
+            if str(page_seed(q.get("year"), q.get("page") or "", "q")) != q.get("right"):
+                return "ok", "No, that wasn't it", 0, "no"
+            said = self.act_foul({"do": "claim", "what": "quiz", "page": q.get("page")}, me)
+            return ("ok", "Right: 2 coins", 0, "coin") if said["ok"] else ("error", said["error"], 0, "no")
+
+        def wii_do_cover(self, q, me, race, note="", sound=""):
+            """What is lying over this player's article, and how to be rid of it."""
+            b = self.wii_button
+            with state.lock:
+                f = self.wii_foul(race, me)
+                hit = next((h for h in f["hits"] if h["card"] in FOUL_COVERS), None) if f else None
+                if not hit:
+                    return "ok", note, 0, sound
+                kept = self.wii_memory(race, me)
+                if kept["cover"].get("id") != hit["id"]:
+                    kept["cover"] = {"id": hit["id"], "on": set(range(6)), "left": 2, "picked": set(), "want": ""}
+                c, card = kept["cover"], hit["card"]
+                if card == "captcha" and not c["want"]:
+                    c["want"] = random.choice(list(WII_THINGS))
+                    right = random.sample(WII_THINGS[c["want"]], random.randint(2, 4))
+                    rest = [x for k, v in WII_THINGS.items() if k != c["want"] for x in v]
+                    c["tiles"], c["right"], c["picked"] = right + random.sample(rest, 9 - len(right)), set(right), set()
+                    random.shuffle(c["tiles"])
+                coins = f["coins"]
+            if card == "cookie":
+                text = "<h1>We value your privacy</h1><p>That is why there are six of these.</p>" + "".join(
+                    '<p class="li">%s</p>' % b("%s: %s" % (name, "ON" if i in c["on"] else "off"), what="cookie", i=i)
+                    for i, name in enumerate(WII_COOKIES)) + "<p>%s</p><p>%s</p>" % (
+                        b("Save my choices", what="cookies"), b("Accept all", what="cookies", all=1))
+            elif card == "captcha":
+                text = "<h1>Pick every %s</h1><p>%s</p>" % (c["want"], "Just checking you're a person." if c["left"] == 2 else "One more to be sure.") + \
+                    "".join('<p class="li">%s</p>' % b(("[x] " if t in c["picked"] else "[ ] ") + t, what="tile", t=t) for t in c["tiles"]) + \
+                    "<p>%s</p>" % b("Check", what="check")
+            else:
+                text = "<h1>%s has your article</h1><p>Pay up, or get it back for free in %d seconds.</p><p>%s</p>" % (
+                    html.escape(hit["by_name"]), max(0, hit["until"] - now()) + 1,
+                    b("Pay %d of your %d coins" % (FOUL_RANSOM, coins), what="pay") if coins >= FOUL_RANSOM else "You only have %d coins." % coins)
+            return "ok", note, 0, sound, text
+
+        def wii_covered(self, race, me, card):
+            """What the player has picked so far on the cover that is on them."""
+            f = self.wii_foul(race, me)
+            hit = next((h for h in f["hits"] if h["card"] == card), None) if f else None
+            c = self.wii_memory(race, me)["cover"] if hit else {}
+            return c if c.get("id") == (hit or {}).get("id", "") else None
+
+        def wii_do_cookie(self, q, me, race):
+            c = self.wii_covered(race, me, "cookie")
+            if c and q.get("i", "").isdigit():
+                c["on"] ^= {int(q["i"])}
+            return self.wii_do_cover(q, me, race, sound="click")
+
+        def wii_do_cookies(self, q, me, race):
+            c = self.wii_covered(race, me, "cookie")
+            if not c:
+                return "ok", ""
+            n = 6 if q.get("all") else len(c["on"])
+            secs = round(n * 20 / 6)
+            self.act_foul({"do": "done", "id": c["id"]}, me)
+            return "ok", f"{n} cookies left on: that cost you {secs} seconds" if secs else "No cookies, no charge", secs, "no" if secs else "yes"
+
+        def wii_do_tile(self, q, me, race):
+            c = self.wii_covered(race, me, "captcha")
+            if c and q.get("t") in c.get("tiles", ()):
+                c["picked"] ^= {q["t"]}
+            return self.wii_do_cover(q, me, race, sound="click")
+
+        def wii_do_check(self, q, me, race):
+            c = self.wii_covered(race, me, "captcha")
+            if not c or not c["want"]:
+                return self.wii_do_cover(q, me, race)
+            right = c["picked"] == c["right"]
+            c["left"] -= right
+            c["want"] = ""
+            if c["left"] <= 0:
+                self.act_foul({"do": "done", "id": c["id"]}, me)
+                return "ok", "You're a person", 0, "yes"
+            return self.wii_do_cover(q, me, race, "" if right else "Not quite. Try this one.", "yes" if right else "no")
+
+        def wii_do_pay(self, q, me, race):
+            c = self.wii_covered(race, me, "ransom")
+            said = self.act_foul({"do": "pay", "id": c["id"]}, me) if c else {"ok": True}
+            return ("ok", "", 0, "coin") if said["ok"] else ("error", said["error"], 0, "no")
 
         def do_OPTIONS(self):
             # Preflight for cross-origin POSTs from a Pages-hosted front-end.
@@ -3022,6 +3835,10 @@ def make_handler(state, net, hub):
             path = self.path.split("?")[0]
             if path == "/api/wii/go":
                 self._send(200, self.wii_go().encode("utf-8"), "text/plain; charset=utf-8")
+                hub.publish()
+                return
+            if path == "/api/wii/do":
+                self._send(200, self.wii_do().encode("utf-8"), "text/plain; charset=utf-8")
                 hub.publish()
                 return
             body = self._read_json()

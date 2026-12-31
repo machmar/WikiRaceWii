@@ -14,7 +14,7 @@
 #define PATIENCE 25000                     /* ms; the server itself waits 12 s for Wikipedia, twice at most */
 #define MOST (4 << 20)
 
-char *http(const char *host, int port, const char *method, const char *path, const char *body) {
+char *http(const char *host, int port, const char *method, const char *path, const char *body, int *length) {
 	struct sockaddr_in to = {0};
 	static const char shape[] = "%s %s HTTP/1.0\r\nHost: %s:%d\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s";
 	char *ask, *got = NULL, *start = NULL;
@@ -66,6 +66,7 @@ char *http(const char *host, int port, const char *method, const char *path, con
 		else if (size && size < start && atoi(size + 16) != got + len - (start + 4)) start = NULL;
 	}
 	if (!start) { free(got); return NULL; }
-	memmove(got, start + 4, got + len + 1 - (start + 4));
+	*length = got + len - (start + 4);
+	memmove(got, start + 4, *length + 1);
 	return got;
 }

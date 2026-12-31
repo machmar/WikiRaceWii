@@ -228,11 +228,13 @@ checkout, in Git Bash:
 
     MSYS_NO_PATHCONV=1 wsl -d devkitpro -u root -- sh /mnt/d/<checkout>/wii/build.sh
 
-- `wii/make_data.py` makes the letters and the icon. It needs Pillow, and only
-  running again when one of them changes.
+- `wii/make_data.py` makes the letters, the strange fonts out of `foul-fonts.css`,
+  the sounds and the icon. It needs Pillow, fontTools and node, and only running
+  again when one of them changes.
 - `test_wii_app.py` plays races with the app's own code on a computer, against a
   real server with Wikipedia made up, and checks its memory use as it goes. Run it
-  with `python3` in the same environment. `test_wii.py` covers the server's half
+  with `python3` in the same environment. Four parts run side by side; name one to
+  run it alone (`races`, `hunts`, `cards`, `coins`). `test_wii.py` covers the server's half
   and runs anywhere.
 - `wii_host.c` is the pretend Wii under it. `main.c` is the one file it leaves out,
   so the graphics chip, the real remotes, the SD card and the Wii's own network
