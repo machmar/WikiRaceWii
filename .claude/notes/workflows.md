@@ -152,6 +152,12 @@ can find itself racing. Give up (`post('/give_up', …)`) to get out of it.
   decoder, the vote that somebody has left, and arriving after the end. Starts
   its own server and stubs Wikipedia. Needs `pip install zxing-cpp pillow` on
   top of Playwright. Set `WIKIRACE_SHOTS` to a folder to keep pictures.
+- `test_wii.py` — the Wii's half of the server: what an article is cut down to,
+  the race's rules on it, `/api/wii`, and that `wii.html` uses nothing newer than
+  its browser. Runs the server inside itself with Wikipedia faked, and needs
+  neither Playwright nor the internet. To play `/wii` on a computer, the mouse
+  and arrow keys are the first remote; for all four, set `window.opera =
+  {wiiremote: {update: i => R[i]}}` in the console and move `R`.
 - `test_picture_grids.py` — a box of several pictures in an article keeps them
   inside it and in their rows, while racing, while watching and on a phone,
   issue #60. It lays out Wikipedia's markup with the styles from `ui.html`, so
@@ -190,6 +196,23 @@ the one they asked for. `test_store.py` imports
 `.claude/tools/fixtures/legacy_history.json`, a history file written by the
 last version before SQLite. Keep it as it is: it only proves anything because
 the old code wrote it.
+
+## Building the Wii app
+
+`wii/` builds `boot.dol` with devkitPro. Its package server refuses scripts, so
+the tools come from its official Docker image, imported as a WSL 1 environment
+called `devkitpro` in `D:\devkitPro` (`etc/fetch_image.py` there did it). From a
+checkout, in Git Bash:
+
+    MSYS_NO_PATHCONV=1 wsl -d devkitpro -u root -- sh /mnt/d/<checkout>/wii/build.sh
+
+- `wii/make_data.py` makes the letters and the article it carries. It needs
+  Pillow, and only running again when one of them changes.
+- `.claude/tools/wii_host.c` draws a frame on a computer; its first lines say how.
+- A name that a system header has taken fails at linking, not compiling: `quad`
+  is a macro there.
+- With the Homebrew Channel open, `WIILOAD=tcp:<the Wii> wiiload boot.dol` sends
+  the app over the network, with no SD card.
 
 ## Editing `ui.html`
 

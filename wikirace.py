@@ -19,9 +19,12 @@ Requires Python 3.9+. Standard library only.
 import argparse
 import gzip
 import hashlib
+import html
+import itertools
 import json
 import os
 import random
+import re
 import signal
 import socket
 import sqlite3
@@ -29,8 +32,12 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
+from functools import lru_cache
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1904,6 +1911,163 @@ background:#1f6feb;color:#fff;font-weight:600;cursor:pointer}
 </div></body></html>"""
 
 
+# ---------------------------------------------------------------------------
+# Articles for the Wii
+#
+# Every other player's browser asks Wikipedia itself. The Wii app has no
+# encryption of its own and no use for most of a page, so this server fetches
+# it and keeps the words and the links that count.
+# ---------------------------------------------------------------------------
+
+# The same list as HUB_ARTICLES in ui.html, or a race would ban different pages
+# on a Wii than on a phone.
+HUB_ARTICLES = (
+    "United States", "World War II", "World War I", "England", "France", "Germany",
+    "United Kingdom", "India", "China", "Russia", "Japan", "Canada", "Australia",
+    "Italy", "Spain", "Europe", "Latin", "Animal", "Species", "London",
+    "New York City", "Association football", "Christianity", "Catholic Church",
+    "Soviet Union",
+)
+
+
+def ask_wikipedia(lang, **params):
+    # The language becomes part of the address, so it has to look like one.
+    if not re.fullmatch(r"[a-z][a-z-]{1,11}", lang):
+        raise ValueError("no such Wikipedia")
+    query = urllib.parse.urlencode(dict(params, format="json", formatversion="2"))
+    req = urllib.request.Request(
+        "https://%s.wikipedia.org/w/api.php?%s" % (lang, query),
+        headers={"User-Agent": "WikiRace/1.0 (LAN game; Python urllib)", "Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        body = r.read()
+        if r.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+    return json.loads(body.decode("utf-8"))
+
+
+@lru_cache(maxsize=8)
+def hub_titles(lang):
+    names = {norm_name(t) for t in HUB_ARTICLES}
+    if lang != "en":
+        found = ask_wikipedia("en", action="query", titles="|".join(HUB_ARTICLES),
+                              prop="langlinks", lllang=lang, lllimit="500")
+        for page in found.get("query", {}).get("pages", []):
+            names |= {norm_name(link["title"]) for link in page.get("langlinks", [])}
+    return names
+
+
+class WiiText(HTMLParser):
+    """An article as a flat run of paragraphs, headings and list items, with
+    nothing inside them but text and playable links."""
+
+    VOID = {"area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+    BLOCKS = {"p", "div", "li", "tr", "dt", "dd", "table", "caption", "ul", "ol", "dl", "blockquote",
+              "pre", "figure", "figcaption", "h1", "h2", "h3", "h4", "h5", "h6"}
+    # What ui.html hides as clutter, and what means nothing as plain text.
+    CLUTTER = {"mw-editsection", "metadata", "ambox", "sistersitebox", "mbox-small", "noprint",
+               "mw-jump-link", "catlinks", "toc", "reference", "mw-cite-backlink", "mwe-math-element"}
+    SEP = (None, " \u00b7 ")
+
+    def __init__(self, playable, tables):
+        super().__init__(convert_charrefs=True)
+        self.playable = playable
+        self.hide = self.CLUTTER if tables else self.CLUTTER | {"navbox", "vertical-navbox"}
+        self.blocks, self.kind, self.runs = [], "p", []
+        self.link, self.links = None, 0
+        self.skip = 0               # how deep inside something hidden
+        # An infobox comes first and is several screens tall here, so it goes
+        # after the introduction, as it does on a phone.
+        self.box, self.box_at, self.later = 0, 0, []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.VOID:
+            if tag == "br" and not self.skip:
+                self.runs.append((None, " "))
+            return
+        attrs = dict(attrs)
+        if self.skip or tag in ("style", "script") or \
+                self.hide & set((attrs.get("class") or "").split()) or \
+                re.search(r"display:\s*none", attrs.get("style") or ""):
+            self.skip += 1
+        elif tag in self.BLOCKS:
+            self.flush()
+            self.kind = "li" if tag == "li" else tag if tag in ("h2", "h3") else "p"
+            if tag == "table" and (self.box or {"infobox", "sidebar"} & set((attrs.get("class") or "").split())):
+                if not self.box:
+                    self.box_at = len(self.blocks)
+                self.box += 1
+        elif tag in ("td", "th"):
+            if self.runs and self.runs[-1] != self.SEP:
+                self.runs.append(self.SEP)
+        elif tag == "a":
+            href = attrs.get("href") or ""
+            page = urllib.parse.unquote(href[6:].split("#")[0]).replace("_", " ")
+            if href.startswith("/wiki/") and page in self.playable:
+                self.links += 1     # so that two links side by side stay two
+                self.link = (self.links, page)
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        if self.skip:
+            self.skip -= 1
+        elif tag in self.BLOCKS:
+            self.flush()
+            if tag == "table" and self.box:
+                self.box -= 1
+                if not self.box:
+                    self.later += self.blocks[self.box_at:]
+                    del self.blocks[self.box_at:]
+        elif tag == "a":
+            self.link = None
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.runs.append((self.link, data))
+
+    def flush(self):
+        if self.runs and self.runs[-1] == self.SEP:
+            self.runs.pop()
+        if "".join(t for _, t in self.runs).strip():
+            out = ""
+            for link, run in itertools.groupby(self.runs, key=lambda r: r[0]):
+                text = html.escape(re.sub(r"\s+", " ", "".join(t for _, t in run)))
+                out += '<a rel="%s">%s</a>' % (html.escape(link[1]), text) if link and text.strip() else text
+            # A list item is a paragraph too: with no nesting, the Wii can lay
+            # the page out by walking through it once.
+            tag = "p" if self.kind == "li" else self.kind
+            if tag == "h2" and not self.box:
+                self.blocks += self.later
+                self.later = []
+            self.blocks.append("<%s%s>%s</%s>" % (tag, ' class="li"' if self.kind == "li" else "",
+                                                  out.strip(), tag))
+        self.runs, self.kind = [], "p"
+
+
+def wii_text(source, playable, tables):
+    parser = WiiText(playable, tables)
+    parser.feed(source)
+    parser.close()
+    parser.flush()
+    return "".join(parser.blocks + parser.later)
+
+
+@lru_cache(maxsize=32)
+def wii_article(title, lang, tables, ban_hubs):
+    """An article's real title and its text. Kept, because four players on one
+    sofa start in the same place."""
+    page = ask_wikipedia(lang, action="parse", page=title, prop="text|links", redirects="1",
+                         disableeditsection="1", disabletoc="1")
+    if "error" in page:
+        raise ValueError(page["error"].get("info") or "could not load that article")
+    page = page["parse"]
+    banned = hub_titles(lang) if ban_hubs else set()
+    # Wikipedia says which links are articles, whatever a wiki calls its
+    # other namespaces.
+    playable = {x["title"] for x in page["links"] if x["ns"] == 0 and norm_name(x["title"]) not in banned}
+    return page["title"], wii_text(page["text"], playable, tables)
+
+
 def make_handler(state, net, hub):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2069,6 +2233,8 @@ def make_handler(state, net, hub):
                     body = squeezed
                     headers["Content-Encoding"] = "gzip"
                 self._send(200, body, "text/html; charset=utf-8", cookies=jar, headers=headers)
+            elif path == "/api/wii":
+                self._send(200, self.wii_state().encode("utf-8"), "text/plain; charset=utf-8")
             elif path == "/api/state":
                 # Seat the player here too - this and the event stream race to
                 # be first, and only one of them knowing the origin is enough
@@ -2116,6 +2282,111 @@ def make_handler(state, net, hub):
             else:
                 self._send(404, b"not found", "text/plain")
 
+        # -- the Wii app ----------------------------------------------------
+        # It is written in C, so it is told things a line at a time with tabs
+        # between, and the server keeps its players' routes for it.
+
+        def query(self):
+            return {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+
+        @staticmethod
+        def wii_line(*fields):
+            return "\t".join(re.sub(r"\s+", " ", str(f)) for f in fields) + "\n"
+
+        @staticmethod
+        def wii_goal(race, route):
+            """What is still ahead: the stops not made yet, then the target."""
+            left = missing_checkpoints(race, route)
+            stops = ["%d. %s" % (slot, c) if slot else c
+                     for c, slot in zip(race_checkpoints(race), checkpoint_slots(race)) if c in left]
+            return " \u2192 ".join(stops + [race.get("target") or ""])
+
+        def wii_state(self):
+            """The race, and how each of a Wii's players stands in it."""
+            seats = [s[:64] for s in self.query().get("seats", "").split(",") if s][:4]
+            with state.lock:
+                race = state.active_race()
+                out = self.wii_line("room", state.room)
+                # Asking takes a seat, and somebody seated in a game the Wii
+                # can't play would keep it from ever being over.
+                playable = not race or not no_target(race)
+                players = [state.player(s) if playable else None for s in seats]
+                if race is None:
+                    return out
+                out += self.wii_line("race", race["race_id"], int(playable), int(state.race_live(race)),
+                                     int(race.get("allow_back", True)), race.get("time_limit") or 0)
+                out += self.wii_line("start", "Lost: everyone starts somewhere different" if race.get("lost")
+                                     else race.get("start") or "")
+                finishers = rank_finishers(race)
+                rows = ["%d. %s \u00b7 %d:%02d \u00b7 %d click%s" % (
+                    i + 1, r.get("name", "?"), *divmod(int(r.get("elapsed") or 0), 60),
+                    r.get("clicks", 0), "" if r.get("clicks") == 1 else "s") for i, r in enumerate(finishers)]
+                rows += [r.get("name", "?") + " gave up" for r in race["results"].values() if not r.get("finished")]
+                out += self.wii_line("results", "".join("<p>%s</p>" % html.escape(r) for r in rows))
+                for sid, me in zip(seats, players):
+                    run = me.run if me and me.run and me.run.get("race_id") == race["race_id"] else {}
+                    phase = "late" if run.get("late") else "done" if run.get("done") else \
+                        "racing" if run.get("path") else "new"
+                    out += self.wii_line("seat", sid, phase, run.get("elapsed") or 0, self.wii_goal(race, run.get("path")))
+                return out
+
+        def wii_go(self):
+            """Take a player to a page and hand it back, all in one question: the
+            start, a link, back a page, or the same page again.
+
+            The answer is a line saying how it went, a line with the title, and
+            the article. The move only counts once the page is here."""
+            q = self.query()
+            how = q.get("how", "")
+            with state.lock:
+                me, race = state.player(self.session_id()), state.active_race()
+                if not race or no_target(race) or race["race_id"] != q.get("race"):
+                    return self.wii_line("error", "That race is over")
+                run = me.run if me.run and me.run.get("race_id") == race["race_id"] else {}
+                route, times, clicks = list(run.get("path") or []), list(run.get("times") or []), run.get("clicks") or 0
+                rules = (race.get("lang") or "en", bool(race.get("allow_tables")), bool(race.get("ban_hubs")))
+            if run.get("done"):
+                return self.wii_line("error", "You are out of this race")
+            if route and how in ("start", "again"):
+                how, title = "again", run.get("article") or route[-1]
+            elif how == "start":
+                begin = self.act_start_page({}, me)
+                if not begin["ok"]:
+                    return self.wii_line("error", "%s is already racing" % begin.get("name", me.name))
+                title = begin["start"]
+            elif how == "click" and route and q.get("title"):
+                title = q["title"]
+            elif how == "back" and len(route) > 1 and race.get("allow_back", True):
+                title = route[-2]
+            else:
+                return self.wii_line("error", "That can't be done now")
+            try:
+                elapsed = round(max(0.0, float(q.get("elapsed") or 0)), 1)
+                title, text = wii_article(title, *rules)
+            except (OSError, ValueError, KeyError) as e:
+                log("article for a Wii failed", ascii(title), e)
+                return self.wii_line("error", "Wikipedia didn't give us that page")
+            if how == "start":
+                route, times, clicks = [title], [elapsed], 0
+            elif how == "click":
+                route, times, clicks = route + [title], times + [elapsed], clicks + 1
+            elif how == "back":         # free, and it leaves the route, as in the browser
+                route, times = route[:-1], times[:-2] + [elapsed]
+            report = {"race_id": race["race_id"], "article": title, "path": route, "times": times,
+                      "clicks": clicks, "elapsed": elapsed}
+            said = self.act_progress(report, me) or {}
+            if said.get("ok") is False:
+                return self.wii_line("error", "%s is already racing" % said["name"] if said.get("name") else said["error"])
+            word, note = "ok", ""
+            if norm_name(title) == norm_name(race.get("target")):
+                said = self.act_finish(report, me)
+                if said["ok"]:
+                    word = "won"
+                else:
+                    note = "Still to visit: " + ", ".join(said["missing"]) if said.get("missing") else \
+                        "Out of order: " + ", ".join(said["wrong"]) if said.get("wrong") else said["error"]
+            return self.wii_line(word, note, clicks, len(route), self.wii_goal(race, route)) + self.wii_line(title) + text
+
         def do_OPTIONS(self):
             # Preflight for cross-origin POSTs from a Pages-hosted front-end.
             self.send_response(204)
@@ -2129,6 +2400,10 @@ def make_handler(state, net, hub):
                 self._send(403, b"join code required", "text/plain")
                 return
             path = self.path.split("?")[0]
+            if path == "/api/wii/go":
+                self._send(200, self.wii_go().encode("utf-8"), "text/plain; charset=utf-8")
+                hub.publish()
+                return
             body = self._read_json()
             handlers = {
                 "/api/name": self.act_name,

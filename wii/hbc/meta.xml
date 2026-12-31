@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<app version="1">
+  <name>WikiRace</name>
+  <coder>machmar</coder>
+  <version>0.1</version>
+  <short_description>Race through Wikipedia</short_description>
+  <long_description>First test: four pointers and one article in split screen. Point and press A on a link, up and down to scroll, left and right for a screenful, + and - for the size of the text, HOME to leave.</long_description>
+</app>

@@ -18,6 +18,25 @@ pick another.
 
 Guests get a name for the session and are left out of the standings.
 
+## The Wii gets a homebrew app, not a web page
+
+The first try was `wii.html`, a page for the Internet Channel, because that
+needed nothing installed. It was tried on a real Wii and dropped. The browser
+does report several remotes, but it ran the page's 100ms timer every 2.4
+seconds while each run took 2ms, so the time went inside the browser and no
+trimming of the page could get it back. Pointers moved less than once a second
+and short presses were missed.
+
+So `wii/` is an app in C, drawn with the graphics chip. It starts as a test of
+pointers and reading: four panes and one article it carries with it.
+
+- **The server still fetches the articles** (`/api/article`), so the app needs
+  neither encryption nor an HTML parser worth the name.
+- **Drawing is apart from the machine** (`ui.c` against `main.c`), so a frame
+  can be looked at on a computer.
+- **`wii.html` and `/wii` are still in the tree** and go once the app plays a
+  whole race.
+
 ## Rules travel with the race
 
 Every rule lives in the race record, not in each browser's settings, so
