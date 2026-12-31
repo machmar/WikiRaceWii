@@ -106,14 +106,15 @@ check("with no race there is the room and who is in it",
 ask("/api/start_race?sid=a", RULES)
 got = go("p", "start")[2]
 check("a colon in a title is still an article, and the section is dropped",
-      '<a rel="Star Wars: A New Hope">a film</a>' in got, got)
+      '<a rel="Star Wars: A New Hope">a <i>film</i></a>' in got, got)
 check("a page outside the encyclopedia is plain text", "help" in got and "Help:Contents" not in got, got)
 check("a title with quotes survives as an attribute", 'rel="Caf\u00e9 &quot;X&quot;"' in got, got)
 check("text that looks like a tag stays text", "&lt;b&gt;" in got, got)
 check("clutter, footnotes and hidden text are gone", not re.search(r"clutter|\[1\]|hidden|\.x", got), got)
 check("the tables at the foot are gone", "foot" not in got, got)
 check("the infobox comes after the introduction", got.index("Near") < got.index("Orbits") < got.index("Next"), got)
-check("a list in a list is two items", got.count('class="li"') == 2, got)
+check("a list in a list is two items, one further in", 'class="li1">One<' in got and 'class="li2"><a' in got, got)
+check("the infobox is a frame with its rows in it", '<box><row><k>Orbits</k><v><a rel="Earth">Earth</a> inner</v></row></box>' in got, got)
 check("no pictures unless they are asked for", "<img" not in got)
 got = go("p", "again", pictures=1)[2]
 check("a picture is a line of its own, and an icon is nothing",
@@ -146,7 +147,7 @@ check("an old race takes no moves", go("b", "click", "Gold", race="old")[0]["wor
 check("reaching the target wins", go("b", "click", "Earth", 7.5)[0]["word"] == "won")
 s = wii("b")
 check("and is a result with the time, the clicks and the points",
-      s["b"]["phase"] == "done" and s["results"][0].startswith("<p>1. Bea \u00b7 0:07 \u00b7 2 clicks \u00b7 +"), s)
+      s["b"]["phase"] == "done" and 'n="+' in s["page"][0] and 't="1. Bea" s="0:07 \u00b7 2 clicks"' in s["page"][0], s)
 run = state.locals["b"].run
 check("the route is kept for the replay", (run["path"], run["times"]) == (["Moon", "Earth"], [5.0, 7.5]), run)
 check("the others hear of it", wii("p")["news"] == ["", "Bea finished in 2 clicks / 7.5s"])
@@ -154,7 +155,10 @@ check("once", "news" not in wii("p"))
 check("a name in the race can't be taken by somebody else", do("p", what="name", name="Bea")[0][0] == "error")
 ask("/api/give_up?sid=a", {})
 do("p", what="quit")
-check("somebody who comes too late is told so", wii("late")["late"]["phase"] == "late")
+s = wii("late")
+check("somebody who comes too late is told so, and can be ready for the next", s["late"]["phase"] == "late" and "what=ready" in s["page"][0], s)
+check("ready is kept and shown to the others", do("late", what="ready", value=1)[0][0] == "ok" and state.locals["late"].ready and
+      't="%s" pills="+Ready"' % state.locals["late"].name in wii("b")["page"][0], wii("b")["page"])
 check("everybody who has a score is there to play as", "Bea" in do("late", what="names")[1] or
       "Bea" in [r["name"] for r in state.leaderboard()])
 

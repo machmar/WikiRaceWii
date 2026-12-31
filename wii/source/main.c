@@ -15,6 +15,7 @@
 #include <ogc/conf.h>
 #include <ogc/lwp_watchdog.h>
 #include <wiiuse/wpad.h>
+#include "art_bin.h"
 #include "font.h"
 #include "font_bin.h"
 #include "sounds.h"
@@ -28,7 +29,7 @@ static GXRModeObj *mode;
 static void *buffers[2];
 static int width;
 static const int height = 480;
-static GXTexObj letters;
+static GXTexObj sheets[3];                 /* two of letters and shapes, and one of little pictures */
 
 static void corner(float x, float y, uint32_t rgba, float u, float v) {
 	GX_Position2f32(x, y);
@@ -36,34 +37,49 @@ static void corner(float x, float y, uint32_t rgba, float u, float v) {
 	GX_TexCoord2f32(u, v);
 }
 
-void letter(float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t c) {
+/* Which sheet is drawn from. The letters only say how solid a dot is, and the
+   corners what colour; a picture has its own colours. */
+enum { PICTURES = 3 };
+static void draw_from(int map) {
+	static int last = -1;
+	if (map == last) return;
+	last = map;
+	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0 + map, GX_COLOR0A0);
+	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, map >= 2 ? GX_CC_TEXC : GX_CC_RASC);
+}
+
+static void piece(float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t top, uint32_t bottom) {
 	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-	corner(x, y, c, u0, v0);
-	corner(x + w, y, c, u1, v0);
-	corner(x + w, y + h, c, u1, v1);
-	corner(x, y + h, c, u0, v1);
+	corner(x, y, top, u0, v0);
+	corner(x + w, y, top, u1, v0);
+	corner(x + w, y + h, bottom, u1, v1);
+	corner(x, y + h, bottom, u0, v1);
 	GX_End();
 }
 
+void letter(int sheet, float x, float y, float w, float h, float u0, float v0, float u1, float v1, uint32_t top, uint32_t bottom) {
+	draw_from(sheet);
+	piece(x, y, w, h, u0, v0, u1, v1, top, bottom);
+}
+
+void coloured(float x, float y, float w, float h, float u0, float v0, float u1, float v1, int alpha) {
+	draw_from(2);
+	piece(x, y, w, h, u0, v0, u1, v1, 0xffffff00 | alpha, 0xffffff00 | alpha);
+}
+
 void tri(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t c) {
-	const float u = 4.0f / SHEET_W, v = 4.0f / SHEET_H;    /* the solid corner of the letters */
+	const float in = 4.0f / SHEET;                 /* the solid corner of the letters */
+	draw_from(0);
 	GX_Begin(GX_TRIANGLES, GX_VTXFMT0, 3);
-	corner(x0, y0, c, u, v);
-	corner(x1, y1, c, u, v);
-	corner(x2, y2, c, u, v);
+	corner(x0, y0, c, in, in);
+	corner(x1, y1, c, in, in);
+	corner(x2, y2, c, in, in);
 	GX_End();
 }
 
 /* ---- pictures ---- */
 
 typedef struct { GXTexObj object; void *dots; int fresh; float u, v; } Picture;
-
-/* The letters say how solid a dot is and the corners what colour; a picture has
-   its own colours. */
-static void draw_with(int picture) {
-	GX_SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, picture ? GX_TEXMAP1 : GX_TEXMAP0, GX_COLOR0A0);
-	GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, picture ? GX_CC_TEXC : GX_CC_RASC);
-}
 
 typedef struct { struct jpeg_error_mgr base; jmp_buf out; } Failure;
 static void failed(j_common_ptr info) { longjmp(((Failure *)info->err)->out, 1); }
@@ -150,15 +166,10 @@ void picture_draw(void *picture, float x, float y, float w, float h, int upside_
 	float u = p->u, v = p->v;
 	/* Its memory may have held another one, which the chip still remembers. */
 	if (p->fresh) { GX_InvalidateTexAll(); p->fresh = 0; }
-	GX_LoadTexObj(&p->object, GX_TEXMAP1);
-	draw_with(1);
-	GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
-	corner(x, y, 0xffffffff, upside_down ? u : 0, upside_down ? v : 0);
-	corner(x + w, y, 0xffffffff, upside_down ? 0 : u, upside_down ? v : 0);
-	corner(x + w, y + h, 0xffffffff, upside_down ? 0 : u, upside_down ? 0 : v);
-	corner(x, y + h, 0xffffffff, upside_down ? u : 0, upside_down ? 0 : v);
-	GX_End();
-	draw_with(0);
+	GX_LoadTexObj(&p->object, GX_TEXMAP0 + PICTURES);
+	draw_from(PICTURES);
+	if (upside_down) piece(x, y, w, h, u, v, 0, 0, 0xffffffff, 0xffffffff);
+	else piece(x, y, w, h, 0, 0, u, v, 0xffffffff, 0xffffffff);
 }
 
 void picture_free(void *picture) {
@@ -226,19 +237,23 @@ static void video(void) {
 	GX_SetNumTexGens(1);
 	GX_SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
 	GX_SetNumTevStages(1);
-	draw_with(0);
+	draw_from(0);
 	/* A picture has no alpha of its own, which reads as solid. */
 	GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO);
 	GX_SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 	GX_SetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
 
-	/* A copy, because the graphics chip wants it on a 32 byte boundary. */
-	void *sheet = memalign(32, font_bin_size);
+	/* A copy, because the graphics chip wants them on a 32 byte boundary. */
+	u8 *sheet = memalign(32, font_bin_size), *art = memalign(32, art_bin_size);
 	memcpy(sheet, font_bin, font_bin_size);
+	memcpy(art, art_bin, art_bin_size);
 	DCFlushRange(sheet, font_bin_size);
-	GX_InitTexObj(&letters, sheet, SHEET_W, SHEET_H, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	DCFlushRange(art, art_bin_size);
+	GX_InitTexObj(&sheets[0], sheet, SHEET, SHEET, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObj(&sheets[1], sheet + SHEET * SHEET, SHEET, SHEET, GX_TF_I8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+	GX_InitTexObj(&sheets[2], art, ART_W, ART_H, GX_TF_RGBA8, GX_CLAMP, GX_CLAMP, GX_FALSE);
 	GX_InvalidateTexAll();
-	GX_LoadTexObj(&letters, GX_TEXMAP0);
+	for (int i = 0; i < 3; i++) GX_LoadTexObj(&sheets[i], GX_TEXMAP0 + i);
 
 	guOrtho(flat, 0, height, 0, width, 0, 10);
 	GX_LoadProjectionMtx(flat, GX_ORTHOGRAPHIC);
@@ -321,11 +336,16 @@ void sound(int player, int which) {
 
 /* It is off until asked for, and a remote that has just connected isn't ready to
    be asked. */
+static u32 ask_again[4];
 static void speaker_on(int player) {
-	static u32 again[4];
-	if (WPAD_IsSpeakerEnabled(player) == WPAD_ERR_NONE || now_ms() < again[player]) return;
+	if (WPAD_IsSpeakerEnabled(player) == WPAD_ERR_NONE || now_ms() < ask_again[player]) return;
 	WPAD_ControlSpeaker(player, 1);
-	again[player] = now_ms() + 1500;
+	ask_again[player] = now_ms() + 1500;
+}
+
+void speaker_again(int player) {
+	WPAD_ControlSpeaker(player, 0);
+	ask_again[player] = now_ms() + 400;
 }
 
 int main(void) {

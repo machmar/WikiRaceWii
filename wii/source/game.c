@@ -10,19 +10,9 @@
 #include "ui.h"
 
 /* The screens before the game are always the dark ones. */
-#define BG 0x0d1117ff
-#define HEAD 0x141b24ff
-#define FG 0xe6edf3ff
-#define DIM 0x9aa7b4ff
-#define LINK 0x58a6ffff
+#define DARK (&LOOKS[0])
 
 static const uint32_t COLORS[4] = {0x79c0ffff, 0x7ee787ff, 0xffa657ff, 0xd2a8ffff};
-/* Well-linked articles, for a race started from the sofa. */
-static const char *POOL[] = {"Japan", "Egypt", "Iceland", "Antarctica", "Sahara", "Mount Everest", "Paris", "Istanbul",
-	"Physics", "Evolution", "DNA", "Black hole", "Periodic table", "Gold", "Volcano", "Moon", "Mars", "Albert Einstein",
-	"Leonardo da Vinci", "William Shakespeare", "Napoleon", "Cleopatra", "Charles Darwin", "Marie Curie", "Genghis Khan",
-	"Ludwig van Beethoven", "Vincent van Gogh", "Aristotle", "Pablo Picasso", "Pacific Ocean", "Photosynthesis", "Mathematics"};
-#define POOLED (int)(sizeof POOL / sizeof *POOL)
 
 /* ---- asking the server, away from the drawing ---- */
 
@@ -61,7 +51,11 @@ static void *work(void *with) {
 			char *page = strchr(j->reply, '\n');
 			snprintf(j->head, sizeof j->head, "%.*s", (int)strcspn(j->reply, "\n"), j->reply);
 			if (j->what == GO && page) page = strchr(page + 1, '\n');
-			if (page && page[1]) { j->page = page_new(j->reply, page + 1, j->width, j->size); j->reply = NULL; }
+			if (page && page[1]) { 
+				/* The target can be read in a menu, and is an article there too. */
+				j->page = page_new(j->reply, page + 1, j->width, j->size, j->what == GO || !strncmp(j->head, "article", 7));
+				j->reply = NULL;
+			}
 		}
 		set_state(j, ANSWERED);
 	}
@@ -72,6 +66,7 @@ static void *work(void *with) {
 
 enum { OFF, LOBBY, COUNT, RACE, DONE };
 enum { NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES };
+enum { NO_KEYS, FIND, NAME };
 
 /* The cards that aren't a view's to draw. */
 enum { OTHER_CARD = 1 << 10, TORCH = 1 << 11, TOMATO = 1 << 12, COLOURS = 1 << 13, COVERS = 1 << 14 };
@@ -83,7 +78,7 @@ static const struct { const char *name; unsigned bit; } CARD_BITS[] = {
 static const char *THEMES[3] = {"dark", "light", "wiki"};
 
 typedef struct {
-	char id[12];
+	char id[12], name[14];
 	unsigned card;
 	int theme;
 	float x, y;
@@ -95,6 +90,7 @@ typedef struct {
 
 typedef struct {
 	int number;
+	float x, y, w, h;                      /* the whole pane; v is the page in it */
 	View v;
 	Job job, menu_job, picture_job;
 	int stage, loading, how, won, theme;
@@ -103,13 +99,24 @@ typedef struct {
 	int guest, renamed;
 	char goal[700], score[60], back[40], brief[300];
 	char *doc;                             /* what is shown, when it isn't an article */
+	char *lobby;                           /* what the server has for them between races */
 	int clocked;                           /* the server runs the clock, in Rabbit */
 	float ends;
 	uint32_t started, load_at, count_until, hold_until, retry_at, moved_at, flash_until;
-	int counted;
+	int counted, ticked;
+	uint32_t count_at, won_at, shaken, splash_at;
+	int splash;                            /* a card that has just landed: its picture, */
+	char splashed[40];                     /* and its name */
+	int queue[4], queued_n;                /* sounds waiting for the one before them */
+	uint32_t loud_until;
+	int keys, found, found_at;             /* the keyboard: what for, and where in the page */
+	char typed[40];
+	uint32_t keys_at;
+	char gold[300];
+	int gold_page;
 	char news[NEWS][260];
 	int news_n;
-	uint32_t news_from;
+	uint32_t news_from, news_new;
 	Hit hits[HITS], coming[HITS];
 	int hit_n, coming_n, pull;
 	char rid[12];                          /* the cover they have just got rid of */
@@ -132,7 +139,6 @@ static int pictures = 1, sounds = 1;
 
 enum { MENU, ADDRESS, SIZE, CONTROLS, PLAYERS, GAME };
 static int screen;
-static int no_back;                        /* for the races started here */
 
 static struct {
 	char host[64], code[64], room[80];
@@ -140,16 +146,35 @@ static struct {
 } server;
 
 static struct {
-	char id[20], kind[16], start[300], now[300], here[300], *results;
-	int live, contents;
+	char id[20], kind[16], start[300], now[300], here[300];
+	int live, contents, find;
 } race;
+
+#define HEAD 27                            /* the line along the top of a pane */
 
 static int later(uint32_t t) { return (int32_t)(t - now_ms()) > 0; }
 static void copy(char *to, int room, const char *from) { snprintf(to, room, "%s", from); }
 
+/* A remote can only play one thing at a time: started over another, both are lost
+   and sometimes everything after them. So they wait their turn, the newest few. */
 static void play(Player *p, const char *name) {
-	for (int i = 0; sounds && i < (int)(sizeof SOUNDS / sizeof *SOUNDS); i++)
-		if (!strcmp(SOUNDS[i].name, name)) sound(p->number, i);
+	if (!sounds || !*name) return;
+	for (int i = 0; i < (int)(sizeof SOUNDS / sizeof *SOUNDS); i++) {
+		if (strcmp(SOUNDS[i].name, name)) continue;
+		/* A click is only worth hearing at once. */
+		if (p->queued_n && !strcmp(name, "click")) return;
+		if (p->queued_n == 3) { memmove(p->queue, p->queue + 1, 2 * sizeof(int)); p->queued_n--; }
+		p->queue[p->queued_n++] = i;
+	}
+}
+
+static void sound_step(Player *p) {
+	if (!p->queued_n || later(p->loud_until)) return;
+	int which = p->queue[0];
+	memmove(p->queue, p->queue + 1, 3 * sizeof(int));
+	p->queued_n--;
+	sound(p->number, which);
+	p->loud_until = now_ms() + SOUNDS[which].length / 6 + 45;       /* 6 samples to a millisecond */
 }
 
 static void escape(char *out, int room, const char *s) {
@@ -191,7 +216,7 @@ static void say(Player *p, const char *s) {
 	if (p->news_n && !strcmp(p->news[p->news_n - 1], s)) return;
 	if (p->news_n == NEWS) { memmove(p->news[1], p->news[2], sizeof p->news[0] * (NEWS - 2)); p->news_n--; }
 	copy(p->news[p->news_n], sizeof p->news[0], s);
-	if (!p->news_n++) p->news_from = now_ms();
+	if (!p->news_n++) p->news_from = p->news_new = now_ms();
 }
 
 /* The answer to something they just did, which goes before anything else. */
@@ -201,15 +226,19 @@ static void tell(Player *p, const char *s) {
 	say(p, s);
 }
 
-/* Shows something of our own, unless it is what is there already. */
+/* Shows something that isn't an article, unless it is what is there already. */
 static void show(Player *p, const char *html) {
 	if (p->doc && !strcmp(p->doc, html)) return;
 	float at = p->doc ? p->v.at : 0;
+	uint32_t born = p->v.born;
+	int had = p->doc != NULL;
 	free(p->doc);
 	p->doc = strdup(html);
 	char *mem = strdup(html);
-	if (mem) view_show(&p->v, page_new(mem, mem, p->v.w, p->v.size));
+	if (mem) view_show(&p->v, page_new(mem, mem, p->v.w, p->v.size, 0));
 	p->v.at = at;
+	/* Only comes in tile by tile the first time. */
+	if (had) p->v.born = born;
 }
 
 static float elapsed(Player *p) {
@@ -276,19 +305,23 @@ static void save_names(void) {
 
 /* ---- menus ---- */
 
+static float menu_size(Player *p) { return p->v.size > 17 ? 17 : p->v.size < 13 ? 13 : p->v.size; }
+
 static void place_menu(Player *p) {
-	View *v = &p->v, *m = &p->m;
-	int side = p->menu == CONTENTS || p->menu == WHO, wide = v->w * 3 / 4;
-	if (wide > 420) wide = 420;
-	m->bare = 1; m->size = v->size;
-	if (side) {
-		m->w = wide; m->h = v->h - HEAD_H - 2; m->y = v->y + HEAD_H;
-		m->x = p->menu == CONTENTS ? v->x + 2 : v->x + v->w - wide - 2;
+	View *m = &p->m;
+	float top = p->y + HEAD + 3, room = p->h - HEAD - 6, in = ease((now_ms() - p->opened) / 220.0f), wide = p->w * 0.78f;
+	m->size = menu_size(p);
+	m->cut_x = p->x + 2; m->cut_y = p->y + HEAD; m->cut_w = p->w - 4; m->cut_h = p->h - HEAD - 2;
+	if (p->menu == CONTENTS || p->menu == WHO) {
+		/* Slides in from the side it belongs to. */
+		if (wide > 400) wide = 400;
+		m->w = wide; m->h = room; m->y = top;
+		m->x = p->menu == CONTENTS ? p->x + 3 - (1 - in) * wide : p->x + p->w - 3 - wide * in;
 	} else {
-		int high = p->menu == QUIT ? 118 : v->h - HEAD_H - 16;
-		if (high > v->h - HEAD_H - 16) high = v->h - HEAD_H - 16;
-		m->w = v->w - 28 > 520 ? 520 : v->w - 28; m->h = high;
-		m->x = v->x + (v->w - m->w) / 2; m->y = v->y + HEAD_H + (v->h - HEAD_H - high) / 2;
+		float high = p->menu == QUIT ? 132 : room - 4;
+		if (high > room - 4) high = room - 4;
+		m->w = p->w - 20 > 620 ? 620 : p->w - 20; m->h = high;
+		m->x = p->x + (p->w - m->w) / 2; m->y = top + (room - high) / 2 + (1 - in) * room;
 	}
 }
 
@@ -302,35 +335,42 @@ static void menu_ask(Player *p, const char *what, int from) {
 	if (from) { copy(p->asked, sizeof p->asked, what); p->refresh_at = now_ms() + 1500; }
 	if (from == 1) p->menu_waits = 1;
 	p->job_from = from; p->job_turn = p->menu_turn;
-	p->menu_job.width = p->m.w; p->menu_job.size = p->v.size;
+	p->menu_job.width = p->m.w; p->menu_job.size = menu_size(p);
 	ask(&p->menu_job, DO, "/api/wii/do?sid=%s&race=%s&%s", p->id, p->race, what);
 }
 
 static void menu_page(Player *p, char *html) {
 	float at = p->m.page ? p->m.at : 0;
-	if (html) view_show(&p->m, page_new(html, html, p->m.w, p->v.size));
+	uint32_t born = p->m.born;
+	int had = p->m.page != NULL;
+	if (html) view_show(&p->m, page_new(html, html, p->m.w, menu_size(p), 0));
 	p->m.at = at;
+	if (had) p->m.born = born;
 }
 
 static void menu_ours(Player *p) {
 	static char html[3000];
-	int n = 0;
 	if (p->menu == QUIT)
-		n = snprintf(html, sizeof html, "<h1>Do you want to give up?</h1><p><a rel=\"*yes\">Yes, give up</a> \xc2\xb7 <a rel=\"*no\">No, keep racing</a></p>"
-			"<p>1 again is yes, B is no.</p>");
-	else {
-		n = snprintf(html, sizeof html, "<h1>Settings</h1><h3>Size of the text</h3><p><a rel=\"*size -\">Smaller</a> \xc2\xb7 <a rel=\"*size +\">Bigger</a></p><h3>Colours</h3><p>");
-		for (int i = 0; i < 3; i++) {
-			static const char *names[] = {"Dark", "Light", "Wikipedia"};
-			const char *dot = i ? " \xc2\xb7 " : "";
-			if (i == p->theme) n += snprintf(html + n, sizeof html - n, "%s%s, now", dot, names[i]);
-			else n += snprintf(html + n, sizeof html - n, "%s<a rel=\"*theme %d\">%s</a>", dot, i, names[i]);
-		}
-		n += snprintf(html + n, sizeof html - n, "</p><h3>For everybody on this Wii</h3><p>Sounds: <a rel=\"*sounds\">%s</a></p><p>Pictures, from the next page on: <a rel=\"*pictures\">%s</a></p>"
-			"<h3>Buttons</h3><p class=\"li\">Up, Down: scroll</p><p class=\"li\">Left: contents</p><p class=\"li\">Right: players</p><p class=\"li\">+: this race</p>"
-			"<p class=\"li\">2: your cards</p><p class=\"li\">1: give up</p><p class=\"li\">B: back, or close</p>", sounds ? "on" : "off", pictures ? "on" : "off");
-	}
+		snprintf(html, sizeof html, "<h1>Do you want to give up?</h1><tile k=\"button\" t=\"Yes, give up\" tone=\"bad\" icon=\"flag\" rel=\"*yes\">"
+			"<tile k=\"button\" t=\"Keep racing\" tone=\"main\" icon=\"run\" rel=\"*no\"><p>1 again is yes, B is no.</p>");
+	else
+		snprintf(html, sizeof html, "<h1>Settings</h1><h3>Size of the text</h3><tile k=\"button\" t=\"Smaller\" icon=\"down\" rel=\"*size -\"><tile k=\"button\" t=\"Bigger\" icon=\"up\" rel=\"*size +\">"
+			"<h3>Colours</h3><tile k=\"button\" t=\"Dark\" icon=\"palette\" on=\"%d\" rel=\"*theme 0\"><tile k=\"button\" t=\"Light\" icon=\"palette\" on=\"%d\" rel=\"*theme 1\">"
+			"<tile k=\"button\" t=\"Wikipedia\" icon=\"palette\" on=\"%d\" rel=\"*theme 2\"><h3>For everybody on this Wii</h3>"
+			"<tile k=\"toggle\" t=\"Sounds\" s=\"Out of your remotes\" icon=\"%s\" on=\"%d\" rel=\"*sounds\"><tile k=\"toggle\" t=\"Pictures\" s=\"From the next page on\" icon=\"picture\" on=\"%d\" rel=\"*pictures\">"
+			"<tile k=\"button\" t=\"Can't hear anything?\" icon=\"sound\" rel=\"*speaker\">",
+			p->theme == 0, p->theme == 1, p->theme == 2, sounds ? "sound" : "silent", sounds, pictures);
 	menu_page(p, strdup(html));
+}
+
+/* What Left opens: finding words, and the contents, as far as the race has them. */
+static void menu_contents(Player *p) {
+	static const char FIND_IT[] = "<tile k=\"button\" t=\"Find words on this page\" icon=\"search\" tone=\"main\" rel=\"*keys 1\">";
+	char *list = race.contents && p->v.page ? page_contents(p->v.page, race.contents) : NULL;
+	char *html = malloc((list ? strlen(list) : 0) + 300);
+	if (html) sprintf(html, "<h1>%s</h1>%s%s", race.contents ? "Contents" : "This page", race.find ? FIND_IT : "", list ? list : "");
+	free(list);
+	menu_page(p, html);
 }
 
 static void shut(Player *p, int quiet) {
@@ -341,13 +381,14 @@ static void shut(Player *p, int quiet) {
 }
 
 static void open_menu(Player *p, int which) {
-	if (which == CONTENTS && !race.contents) { tell(p, "There is no contents list in this race"); play(p, "no"); return; }
+	if (which == CONTENTS && !race.contents && !race.find) { tell(p, "No contents and no finding words in this race"); play(p, "no"); return; }
 	if (which == CARDS && !foul()) { tell(p, "There are no cards in this race"); play(p, "no"); return; }
 	shut(p, 1);
+	p->keys = NO_KEYS;
 	p->menu = which; p->opened = now_ms(); *p->asked = 0;
 	place_menu(p);
 	play(p, which == QUIT ? "ask" : which == COVER ? "pop" : "open");
-	if (which == CONTENTS) menu_page(p, p->v.page ? page_contents(p->v.page, race.contents) : NULL);
+	if (which == CONTENTS) menu_contents(p);
 	else if (which == QUIT || which == SETTINGS) menu_ours(p);
 	else if (which == NAMES) {
 		char what[60];
@@ -378,10 +419,11 @@ static void menu_answered(Player *p) {
 	if (from && here) {
 		if (page) {
 			float at = p->m.at;
+			uint32_t born = p->m.born;
 			/* A page that only came to be kept up to date stays where it was. */
-			int same = from == 2 || p->menu == COVER;
+			int same = (from == 2 || p->menu == COVER) && p->m.page;
 			view_show(&p->m, page);
-			if (same) p->m.at = at;
+			if (same) { p->m.at = at; p->m.born = born; }
 			page = NULL;
 		} else if (strcmp(word, "error") || !p->m.page) {
 			Hit *cover = has(p, COVERS);
@@ -410,15 +452,6 @@ static void keep_menu(Player *p) {
 	menu_ask(p, what, 2);
 }
 
-static void random_race(Player *p) {
-	char start[60], target[60];
-	int a = now_ms() % POOLED, b = (a + 1 + rand() % (POOLED - 1)) % POOLED;
-	escape(start, sizeof start, POOL[a]); escape(target, sizeof target, POOL[b]);
-	tell(p, "Starting...");
-	p->job.width = 200; p->job.size = 1;
-	ask(&p->job, DO, "/api/wii/do?sid=%s&what=random&start=%s&target=%s&back=%d", p->id, start, target, !no_back);
-}
-
 static void save_options(void) {
 	char line[20];
 	snprintf(line, sizeof line, "%d %d", pictures, sounds);
@@ -428,7 +461,7 @@ static void save_options(void) {
 static void tell_view(Player *p) {
 	char what[90];
 	if (p->stage != RACE || !foul()) return;
-	snprintf(what, sizeof what, "what=view&theme=%s&w=%d&h=%d", THEMES[p->theme], p->v.w, p->v.h);
+	snprintf(what, sizeof what, "what=view&theme=%s&w=%d&h=%d", THEMES[p->theme], (int)p->v.w, (int)p->v.h);
 	menu_ask(p, what, 0);
 }
 
@@ -442,8 +475,8 @@ static void follow(Player *p, const char *to, int menu) {
 		} else { play(p, "click"); menu_ask(p, to + 4, menu); }
 	} else if (!strncmp(to, "*heading ", 9)) { view_heading(&p->v, atoi(to + 9)); shut(p, 0); }
 	else if (!strncmp(to, "*size ", 6)) {
-		float size = p->v.size + (to[6] == '+' ? 0.06f : -0.06f);
-		if (size > 0.45f && size < 1.4f) p->v.size = size;
+		float size = p->v.size + (to[6] == '+' ? 1 : -1);
+		if (size > 9 && size < 31) p->v.size = size;
 		play(p, "click"); place_menu(p); menu_ours(p);
 	} else if (!strncmp(to, "*theme ", 7)) {
 		p->theme = atoi(to + 7) % 3;
@@ -453,8 +486,13 @@ static void follow(Player *p, const char *to, int menu) {
 	else if (!strcmp(to, "*yes")) { shut(p, 1); play(p, "quit"); if (idle(&p->job)) leave(p, "quit"); }
 	else if (!strcmp(to, "*no")) shut(p, 0);
 	else if (!strcmp(to, "*names")) open_menu(p, NAMES);
-	else if (!strcmp(to, "*back")) { no_back = !no_back; play(p, "click"); }
-	else if (!strcmp(to, "*random") && !race.live) { play(p, "click"); random_race(p); }
+	else if (!strcmp(to, "*speaker")) { sounds = 1; speaker_again(p->number); p->queued_n = 0; p->loud_until = now_ms() + 1200; play(p, "win"); save_options(); menu_ours(p); }
+	else if (!strncmp(to, "*keys", 5)) {
+		play(p, "open");
+		shut(p, 1);
+		p->keys = strcmp(to, "*keys name") ? FIND : NAME;
+		p->keys_at = now_ms(); p->found = p->found_at = 0; *p->typed = 0;
+	}
 	else if (!strcmp(to, "*coin")) menu_ask(p, "what=coin", 0);
 }
 
@@ -468,7 +506,15 @@ static void land(Player *p, Hit *h) {
 		p->flash_until = now_ms() + 500;
 		play(p, "flash");
 		tell_view(p);
-	} else play(p, h->card == TOMATO ? "splat" : h->card == COVERS ? "pop" : "hit");
+	} else {
+		play(p, h->card == TOMATO ? "splat" : h->card == COVERS ? "pop" : "hit");
+		p->shaken = now_ms();
+	}
+	/* It is held up for a moment, so that they know what hit them. */
+	if (h->card != COVERS && h->card != TOMATO) {
+		p->splash = art_named(h->name, strlen(h->name));
+		p->splash_at = now_ms();
+	}
 }
 
 /* What is on a player now, against what was. */
@@ -521,7 +567,8 @@ static void stands(Player *p, const Seat *s, uint32_t asked_at) {
 		int resume = !strcmp(s->phase, "racing");
 		copy(p->race, sizeof p->race, race.id);
 		shut(p, 1);
-		p->loading = p->won = p->hit_n = p->pull = p->counted = 0;
+		p->loading = p->won = p->hit_n = p->pull = p->counted = p->keys = 0;
+		p->splash_at = p->won_at = 0;
 		*p->aim = *p->rid = 0;
 		p->news_n = 0;
 		p->stage = resume ? RACE : COUNT;
@@ -544,13 +591,13 @@ static void hear(char *reply, uint32_t asked_at) {
 		else if (!strcmp(word, "here")) copy(race.here, sizeof race.here, field(&line));
 		else if (!strcmp(word, "now")) copy(race.now, sizeof race.now, field(&line));
 		else if (!strcmp(word, "start")) copy(race.start, sizeof race.start, field(&line));
-		else if (!strcmp(word, "results")) { free(race.results); race.results = strdup(field(&line)); }
 		else if (!strcmp(word, "race")) {
 			any = 1;
 			copy(race.id, sizeof race.id, field(&line));
 			race.live = atoi(field(&line));
 			copy(race.kind, sizeof race.kind, field(&line));
 			race.contents = atoi(field(&line));
+			race.find = atoi(field(&line));
 		} else if (!strcmp(word, "seat")) {
 			char *id = field(&line);
 			p = NULL;
@@ -563,6 +610,8 @@ static void hear(char *reply, uint32_t asked_at) {
 			s->score = field(&line); s->back = field(&line); s->goal = field(&line); s->name = field(&line);
 			s->guest = atoi(field(&line));
 		} else if (!p || p->stage == OFF) continue;
+		else if (!strcmp(word, "page")) { free(p->lobby); p->lobby = strdup(field(&line)); }
+		else if (!strcmp(word, "gold")) copy(p->gold, sizeof p->gold, field(&line));
 		else if (!strcmp(word, "brief")) copy(p->brief, sizeof p->brief, field(&line));
 		else if (!strcmp(word, "news")) { play(p, field(&line)); say(p, field(&line)); }
 		else if (!strcmp(word, "pull")) p->pull = 1;
@@ -570,6 +619,7 @@ static void hear(char *reply, uint32_t asked_at) {
 			Hit h = {.card = OTHER_CARD};
 			copy(h.id, sizeof h.id, field(&line));
 			const char *card = field(&line);
+			copy(h.name, sizeof h.name, card);
 			for (int i = 0; i < (int)(sizeof CARD_BITS / sizeof *CARD_BITS); i++) if (!strcmp(CARD_BITS[i].name, card)) h.card = CARD_BITS[i].bit;
 			float left = atof(field(&line));
 			h.until = left > 0 ? now_ms() + (uint32_t)(left * 1000) : 0;
@@ -618,12 +668,13 @@ static void answered(Player *p) {
 			free(p->doc); p->doc = NULL;
 			view_show(&p->v, page);
 			if (p->menu == CONTENTS) shut(p, 1);
+			p->keys = NO_KEYS; *p->gold = 0;
 			page = NULL;
 		}
 		p->started += (p->clocked ? 0 : now_ms() - p->load_at) - atoi(fine) * 1000;
 		p->loading = 0;
 		if (p->how == START && wait > 0) p->hold_until = p->count_until + (uint32_t)(wait * 1000);
-		if (!strcmp(word, "won")) { p->stage = DONE; p->won = 1; p->hit_n = p->news_n = 0; shut(p, 1); }
+		if (!strcmp(word, "won")) { p->stage = DONE; p->won = 1; p->won_at = now_ms(); p->hit_n = p->news_n = 0; shut(p, 1); }
 	} else {
 		say(p, *word ? said : "No answer from the server, trying again");
 		play(p, "no");
@@ -690,10 +741,207 @@ static void use_server(const char *line) {
 	for (int i = 0; i < 4; i++) { shut(&players[i], 1); players[i].stage = OFF; players[i].retry_at = 0; *players[i].race = 0; }
 }
 
+/* ---- a frame ---- */
+
+static int racing(void) {
+	for (int i = 0; i < 4; i++) if (players[i].stage == RACE || players[i].stage == COUNT) return 1;
+	return 0;
+}
+
+#define BAR 24
+
+/* Where each of n panes goes in this space. */
+static void split(int n, int k, float x, float y, float w, float h, float gap, float at[4]) {
+	int across = n > 1 ? 2 : 1, down = n > 2 ? 2 : 1;
+	at[2] = (w - gap * (across - 1)) / across; at[3] = (h - gap * (down - 1)) / down;
+	at[0] = x + k % across * (at[2] + gap); at[1] = y + k / across * (at[3] + gap);
+}
+
+static float keys_high(Player *p) { return p->keys ? (p->h - HEAD) * (p->h > 300 ? 0.46f : 0.80f) : 0; }
+
+static void arrange(void) {
+	for (int i = 0; i < seated; i++) {
+		Player *p = &players[i];
+		float at[4];
+		split(seated, i, edge_x, edge_y + BAR, W - 2 * edge_x, H - 2 * edge_y - BAR, 6, at);
+		p->x = at[0]; p->y = at[1]; p->w = at[2]; p->h = at[3];
+		/* Knocked about a little when something has hit it. */
+		float t = (now_ms() - p->shaken) / 380.0f;
+		if (p->shaken && t < 1) p->x += sinf(t * 30) * 5 * (1 - t);
+		p->v.x = p->x + 3; p->v.y = p->y + HEAD; p->v.w = p->w - 6;
+		p->v.h = p->h - HEAD - 5 - keys_high(p) * ease((now_ms() - p->keys_at) / 200.0f);
+	}
+}
+
+static const char *place(void) {
+	static char s[180];
+	int plain = !*server.room || !strcmp(server.room, "default");
+	snprintf(s, sizeof s, server.port == 80 ? "%s%s%s" : "%s%s%s:%d", plain ? "" : server.room, plain ? "" : " \xc2\xb7 ", server.host, server.port);
+	return s;
+}
+
+/* What a player sees who isn't reading an article. */
+static void between(Player *p) {
+	static const char WAIT[] = "<h1>Taking a seat</h1><tile k=\"row\" t=\"Just a moment\" icon=\"wait\">";
+	show(p, p->stage == OFF || !p->lobby ? WAIT : p->lobby);
+}
+
+/* ---- behind and in front of everything ---- */
+
+static void stroke(float x0, float y0, float x1, float y1, float w, uint32_t c) {
+	float dx = x1 - x0, dy = y1 - y0, n = sqrtf(dx * dx + dy * dy);
+	if (n < 0.01f) return;
+	dx *= w / 2 / n; dy *= w / 2 / n;
+	tri(x0 - dy, y0 + dx, x0 + dy, y0 - dx, x1 + dy, y1 - dx, c);
+	tri(x0 - dy, y0 + dx, x1 + dy, y1 - dx, x1 - dy, y1 + dx, c);
+}
+
+/* Articles and the links between them, drifting about in the dark. */
+static void backdrop(void) {
+	enum { DOTS = 26 };
+	static float at[DOTS][2];
+	float t = now_ms() / 1000.0f;
+	shade(0, 0, W, H, 0x111a26ff, 0x080b10ff);
+	for (int i = 0; i < DOTS; i++) {
+		float a = i * 2.399f, b = i * 1.618f;
+		at[i][0] = (0.5f + 0.56f * sinf(a * 3 + t * (0.021f + i % 5 * 0.006f))) * W;
+		at[i][1] = (0.5f + 0.56f * cosf(b * 5 + t * (0.027f + i % 7 * 0.005f))) * H;
+	}
+	for (int i = 0; i < DOTS; i++) for (int j = 0; j < i; j++) {
+		float dx = at[i][0] - at[j][0], dy = at[i][1] - at[j][1], far = sqrtf(dx * dx + dy * dy);
+		if (far < 170) stroke(at[i][0], at[i][1], at[j][0], at[j][1], 1.2f, fade(0x58a6ffff, 0.20f * (1 - far / 170)));
+	}
+	for (int i = 0; i < DOTS; i++) icon(S_ROUND, at[i][0] - 3, at[i][1] - 3, 6, fade(i % 6 ? 0x58a6ffff : GOLD, 0.30f));
+}
+
+static void arrows(const Pad pads[4]) {
+	/* Last, so that everybody's arrow is on top of everything. */
+	for (int i = 0; i < 4; i++) if (pads[i].aims) {
+		float x = pads[i].x - 2, y = pads[i].y - 2, size = pads[i].held & B_A ? 27 : 30;
+		icon(S_POINTER_EDGE, x + 1.5f, y + 2, size, 0x00000070);
+		icon(S_POINTER_EDGE, x, y, size, 0x0b0f14ff);
+		icon(S_POINTER, x, y, size, COLORS[i]);
+	}
+}
+
+static void centred(int face, const char *s, float y, float px, uint32_t color) { text_mid(face, s, W / 2.0f, y, px, color); }
+
+/* ---- the screens before the game ---- */
+
+/* A box that can be chosen: it comes up and lights up when it is. */
+static void slab(const float b[4], float lift, int tone, int on) {
+	Tone t = tone_of(tone, DARK);
+	float y = b[1] - lift * 4;
+	shadow(b[0], y, b[2], b[3], 0.3f + lift * 0.3f);
+	if (lift > 0.02f) icon(S_GLOW, b[0] + b[2] / 2 - b[2] * 0.7f, y + b[3] / 2 - b[2] * 0.7f, b[2] * 1.4f, fade(t.accent, 0.10f * lift));
+	panel(b[0], y, b[2], b[3], 11, blend(t.top, WHITE, lift * 0.10f), t.bottom, on ? GOOD : blend(t.line, WHITE, lift * 0.75f));
+}
+
+#define MOST 10
+/* Chosen by pointing or with the arrows, which go to the nearest box that way.
+   The one A was pressed on, or -1. Anybody's remote will do. */
+static int choose(const Pad pads[4], int *on, int n, float (*at)[4], float *lift) {
+	unsigned hit = 0;
+	static float was_x[4], was_y[4];
+	for (int i = 0; i < 4; i++) hit |= pads[i].pressed;
+	int dx = !!(hit & B_RIGHT) - !!(hit & B_LEFT), dy = !!(hit & B_DOWN) - !!(hit & B_UP), was = *on;
+	if (dx || dy) {
+		float best = 1e9f, x = at[was][0] + at[was][2] / 2, y = at[was][1] + at[was][3] / 2;
+		for (int k = 0; k < n; k++) {
+			float ax = at[k][0] + at[k][2] / 2 - x, ay = at[k][1] + at[k][3] / 2 - y;
+			float along = dx ? ax * dx : ay * dy, off = fabsf(dx ? ay : ax);
+			if (k != was && along > 4 && along + off * 2 < best) { best = along + off * 2; *on = k; }
+		}
+	}
+	for (int i = 0; i < 4; i++) {
+		/* A pointer lying still doesn't take the choice back from the arrows. */
+		float mx = pads[i].x - was_x[i], my = pads[i].y - was_y[i];
+		int moved = pads[i].aims && mx * mx + my * my > 1;
+		was_x[i] = pads[i].x; was_y[i] = pads[i].y;
+		for (int k = 0; moved && k < n; k++) {
+			const float *b = at[k];
+			if (pads[i].x >= b[0] && pads[i].x < b[0] + b[2] && pads[i].y >= b[1] && pads[i].y < b[1] + b[3]) *on = k;
+		}
+	}
+	if (*on != was) play(&players[0], "click");
+	for (int k = 0; k < n; k++) lift[k] += ((k == *on) - lift[k]) * 0.28f;
+	if (hit & B_A) play(&players[0], "yes");
+	return hit & B_A ? *on : -1;
+}
+
+static void title(const char *s, const char *under) {
+	centred(F_BIG, s, 44, 34, WHITE);
+	if (under) centred(F_UI, under, 88, 16, DARK->dim);
+}
+
+static int menu_frame(const Pad pads[4]) {
+	static const struct { const char *name; int shape; } SMALL[] = {{"Pictures", I_PICTURE}, {"Sounds", I_SOUND}, {"Controls", I_HELP}, {"Server", I_SERVER}, {"Screen size", I_TV}, {"Leave", I_LEAVE}};
+	static int on;
+	static float lift[MOST];
+	char line[700];
+	float at[7][4], wide = 540, left = (W - wide) / 2, bob = sinf(now_ms() / 900.0f) * 2.5f;
+
+	float w = measure(F_BIG, "WikiRace", 50);
+	icon(S_GLOW, W / 2.0f - 190, -50, 380, fade(DARK->link, 0.10f));
+	art(art_named("globe", 5), W / 2.0f - w / 2 - 36, 40 + bob, 56, 1);
+	text(F_BIG, "WikiRace", W / 2.0f - w / 2 + 32, 36, 50, WHITE);
+
+	uint32_t state_of_it = reached ? GOOD : tried || online() < 0 ? BAD : GOLD;
+	if (!*server.host) copy(line, sizeof line, "Set the server's address to begin");
+	else if (online() < 0) copy(line, sizeof line, "This Wii isn't connected to the internet");
+	else if (reached) snprintf(line, sizeof line, "Connected to %s", place());
+	else snprintf(line, sizeof line, tried ? "No answer from %s" : "Connecting to %s...", place());
+	w = measure(F_BOLD, line, 15) + 42;
+	panel(W / 2.0f - w / 2, 108, w, 26, 13, 0x141b24e0, 0x141b24e0, fade(state_of_it, 0.6f));
+	icon(S_ROUND, W / 2.0f - w / 2 + 11, 117, 8, fade(state_of_it, reached ? 1 : 0.5f + 0.5f * sinf(now_ms() / 200.0f)));
+	text(F_BOLD, line, W / 2.0f - w / 2 + 27, 111, 15, DARK->fg);
+	if (reached) {
+		if (*race.now && race.live) snprintf(line, sizeof line, "On now: %s", race.now);
+		else snprintf(line, sizeof line, *race.here ? "Here: %s" : "Nobody else is here yet", race.here);
+		int n = strlen(line);
+		w = measure(F_UI, line, 15);
+		paragraph(F_UI, line, n, w > wide ? left : (W - w) / 2, 140, wide + 2, 15, 1, DARK->dim);
+	}
+
+	at[0][0] = left; at[0][1] = 168; at[0][2] = wide; at[0][3] = 66;
+	for (int i = 0; i < 6; i++) {
+		at[i + 1][2] = (wide - 24) / 3; at[i + 1][3] = 78;
+		at[i + 1][0] = left + i % 3 * (at[i + 1][2] + 12); at[i + 1][1] = 246 + i / 3 * 88;
+	}
+	int go = choose(pads, &on, 7, at, lift);
+	slab(at[0], lift[0], reached ? T_MAIN : T_NONE, 0);
+	float y = at[0][1] - lift[0] * 4;
+	art(art_named("flag", 4), at[0][0] + 24, y + 13, 40, reached ? 1 : 0.4f);
+	text(F_BOLD, race.live ? "Join in" : "Join the race", at[0][0] + 82, y + 9, 25, reached ? WHITE : DARK->faint);
+	text(F_UI, race.live ? "A race is on right now" : "One to four players on this Wii", at[0][0] + 83, y + 38, 14.5f, reached ? 0xd3e4fdff : DARK->faint);
+	icon(I_PLAY, at[0][0] + wide - 52, y + 17, 32, reached ? WHITE : DARK->faint);
+	for (int i = 0; i < 6; i++) {
+		float *b = at[i + 1];
+		int lit = i == 0 ? pictures : i == 1 ? sounds : 0;
+		slab(b, lift[i + 1], i == 5 ? T_BAD : i == 3 && !*server.host ? T_POWERFUL : T_NONE, 0);
+		y = b[1] - lift[i + 1] * 4;
+		icon(i == 1 && !sounds ? I_SILENT : SMALL[i].shape, b[0] + 16, y + 14, 28, i < 2 && !lit ? DARK->faint : i == 5 ? 0xff9b95ff : DARK->link);
+		text(F_BOLD, SMALL[i].name, b[0] + 16, y + 46, 17, DARK->fg);
+		if (i < 2) {
+			float x = b[0] + b[2] - 52;
+			rounded(x, y + 18, 38, 20, 10, lit ? GOOD : DARK->sunken, lit ? GOOD : DARK->sunken);
+			icon(S_ROUND, x + (lit ? 20 : 2), y + 20, 16, lit ? WHITE : DARK->dim);
+		} else if (i == 3 && *server.host) paragraph(F_UI, server.host, strlen(server.host), b[0] + 54, y + 18, b[2] - 62, 13.5f, 1, DARK->dim);
+	}
+	if (go == 0 && reached) screen = PLAYERS;
+	if (go == 1) { pictures = !pictures; save_options(); }
+	if (go == 2) { sounds = !sounds; save_options(); if (sounds) for (int i = 0; i < 4; i++) speaker_again(i); }
+	if (go == 3) screen = CONTROLS;
+	if (go == 4) set_up();
+	if (go == 5) screen = SIZE;
+	return go == 6;
+}
+
 static void setup_frame(const Pad pads[4]) {
 	unsigned hit = 0;
 	char s[2] = "", line[160];
 	for (int i = 0; i < 4; i++) hit |= pads[i].pressed;
+	if (hit) play(&players[0], hit & B_A ? "yes" : hit & B_B ? "close" : "click");
 	if (hit & B_RIGHT && spot < 16) spot++;
 	if (hit & B_LEFT && spot > 0) spot--;
 	if (hit & B_UP) digits[spot] = digits[spot] == '9' ? '0' : digits[spot] + 1;
@@ -711,171 +959,19 @@ static void setup_frame(const Pad pads[4]) {
 			screen = MENU;
 		}
 	}
-	static const char *said[] = {"Where is the game?", "The address people type on their phones, in numbers.",
-		"The arrows change it, A keeps it, B leaves it."};
-	for (int i = 0; i < 3; i++) {
-		float size = i ? 0.75f : 1.2f;
-		text(said[i], (W - measure(said[i], size)) / 2, i == 2 ? H - 130 : 90 + i * 45, size, i ? DIM : FG);
-	}
-	float wide = 24, x = (W - wide * 17 - 14 * 4) / 2;
+	title("Where is the game?", "The address people type on their phones, in numbers");
+	float wide = 27, x = (W - wide * 17 - 13 * 4) / 2;
 	for (int i = 0; i < 17; i++) {
-		if (i && i % 3 == 0 && i < 15) { text(i == 12 ? ":" : ".", x + 3, 215, 1.5f, DIM); x += 14; }
-		if (i == spot) box(x - 2, 216, wide - 1, 40, LINK);
+		if (i && i % 3 == 0 && i < 15) { text(F_BOLD, i == 12 ? ":" : ".", x + 3, 206, 28, DARK->dim); x += 13; }
+		Tone t = tone_of(i == spot ? T_MAIN : T_NONE, DARK);
+		shadow(x, 200, wide - 3, 46, 0.3f);
+		panel(x, 200, wide - 3, 46, 6, t.top, t.bottom, t.line);
+		if (i == spot) { icon(I_UP, x + 1, 176, 22, DARK->link); icon(I_DOWN, x + 1, 250, 22, DARK->link); }
 		*s = digits[i];
-		text(s, x + 2, 215, 1.5f, i == spot ? BG : FG);
+		text_mid(F_BOLD, s, x + (wide - 3) / 2, 204, 28, i == spot ? WHITE : DARK->fg);
 		x += wide;
 	}
-}
-
-/* ---- a frame ---- */
-
-static int racing(void) {
-	for (int i = 0; i < 4; i++) if (players[i].stage == RACE || players[i].stage == COUNT) return 1;
-	return 0;
-}
-
-#define BAR 20
-
-/* Where each of n panes goes in this space. */
-static void split(int n, int k, float x, float y, float w, float h, float gap, float at[4]) {
-	int across = n > 1 ? 2 : 1, down = n > 2 ? 2 : 1;
-	at[2] = (w - gap * (across - 1)) / across; at[3] = (h - gap * (down - 1)) / down;
-	at[0] = x + k % across * (at[2] + gap); at[1] = y + k / across * (at[3] + gap);
-}
-
-static void arrange(void) {
-	for (int i = 0; i < seated; i++) {
-		View *v = &players[i].v;
-		float at[4];
-		split(seated, i, edge_x, edge_y + BAR, W - 2 * edge_x, H - 2 * edge_y - BAR, 4, at);
-		v->x = at[0]; v->y = at[1]; v->w = at[2]; v->h = at[3];
-	}
-}
-
-static const char *place(void) {
-	static char s[180];
-	int plain = !*server.room || !strcmp(server.room, "default");
-	snprintf(s, sizeof s, server.port == 80 ? "%s%s%s" : "%s%s%s:%d", plain ? "" : server.room, plain ? "" : " \xc2\xb7 ", server.host, server.port);
-	return s;
-}
-
-/* What a player sees who isn't reading an article. */
-static void between(Player *p) {
-	static char html[16384];
-	char start[260] = "", who[200];
-	/* The name can have a & or a < in it, and this is a page. */
-	int n = 0;
-	for (const char *s = *p->shown ? p->shown : p->name; *s && n < (int)sizeof who - 8; s++)
-		n += sprintf(who + n, *s == '&' ? "&amp;" : *s == '<' ? "&lt;" : "%c", *s);
-	who[n] = 0;
-	if (!race.live)
-		snprintf(start, sizeof start, "<p><a rel=\"*random\">Start a random race</a></p><p><a rel=\"*back\">Going back: %s</a></p>", no_back ? "not allowed" : "allowed");
-	if (p->stage == OFF) snprintf(html, sizeof html, "<h1>%s</h1><p>Taking a seat...</p>", who);
-	else if (p->stage == LOBBY)
-		snprintf(html, sizeof html, "<h1>%s, you're in</h1><p><a rel=\"*names\">Play as somebody else</a></p>%s<p>%s at %s.</p>", who, start,
-			race.live ? "A race is on. You're in for the next one. Others play" : "Any game can be started on a phone or a computer,", place());
-	else
-		snprintf(html, sizeof html, "<h1>%s</h1>%s%s<p><a rel=\"*names\">This is %s. Play as somebody else</a></p>",
-			p->won ? "You made it!" : race.live ? "Still racing..." : "Results", start, race.results ? race.results : "", who);
-	show(p, html);
-}
-
-static void centered(const char *s, float y, float size, uint32_t color) {
-	text(s, (W - measure(s, size)) / 2, y, size, color);
-}
-
-static void arrow(float x, float y, float size, uint32_t color) { tri(x, y, x + size, y, x, y + size, color); }
-
-static void arrows(const Pad pads[4]) {
-	/* Last, so that everybody's arrow is on top of everything. */
-	for (int i = 0; i < 4; i++) if (pads[i].aims) {
-		arrow(pads[i].x - 1, pads[i].y - 2, 21, BG);
-		arrow(pads[i].x, pads[i].y, 17, COLORS[i]);
-	}
-}
-
-/* ---- the screens before the game ---- */
-
-/* Boxes to choose from, by pointing or with the arrows. The one A was pressed
-   on, or -1. Anybody's remote will do. */
-static int choose(const Pad pads[4], int *on, int n, float (*at)[4], int sideways) {
-	unsigned hit = 0;
-	int pressed = -1;
-	for (int i = 0; i < 4; i++) hit |= pads[i].pressed;
-	if (hit & (sideways ? B_RIGHT : B_DOWN)) *on = (*on + 1) % n;
-	if (hit & (sideways ? B_LEFT : B_UP)) *on = (*on + n - 1) % n;
-	for (int i = 0; i < 4; i++) {
-		static float was_x[4], was_y[4];
-		/* A pointer lying still doesn't take the choice back from the arrows. */
-		int moved = pads[i].aims && (was_x[i] - pads[i].x) * (was_x[i] - pads[i].x) + (was_y[i] - pads[i].y) * (was_y[i] - pads[i].y) > 1;
-		was_x[i] = pads[i].x; was_y[i] = pads[i].y;
-		for (int k = 0; k < n; k++) {
-			float *b = at[k];
-			if (moved && pads[i].x >= b[0] && pads[i].x < b[0] + b[2] && pads[i].y >= b[1] && pads[i].y < b[1] + b[3]) *on = k;
-		}
-	}
-	if (hit & B_A) pressed = *on;
-	for (int k = 0; k < n; k++) box(at[k][0], at[k][1], at[k][2], at[k][3], k == *on ? LINK : HEAD);
-	return pressed;
-}
-
-static int menu_frame(const Pad pads[4]) {
-	static int on;
-	char said[7][260], line[700];
-	float at[7][4], wide = 460;
-	snprintf(said[0], sizeof *said, "Join the race");
-	snprintf(said[1], sizeof *said, "Pictures in articles: %s", pictures ? "on" : "off");
-	snprintf(said[2], sizeof *said, "Sounds: %s", sounds ? "on" : "off");
-	snprintf(said[3], sizeof *said, "Controls");
-	snprintf(said[4], sizeof *said, "Server: %s", *server.host ? place() : "not set");
-	snprintf(said[5], sizeof *said, "Screen size");
-	snprintf(said[6], sizeof *said, "Leave");
-
-	centered("WikiRace", 34, 1.6f, FG);
-	if (!*server.host) copy(line, sizeof line, "Set the server's address to begin");
-	else if (online() < 0) copy(line, sizeof line, "This Wii isn't connected to the internet");
-	else if (reached) snprintf(line, sizeof line, "Connected to %s", place());
-	else snprintf(line, sizeof line, tried ? "No answer from %s" : "Connecting to %s...", place());
-	centered(line, 80, 0.72f, reached ? GOOD : tried || online() < 0 ? BAD : DIM);
-	if (reached) {
-		clip(edge_x + 10, 0, W - 2 * edge_x - 20, H);
-		if (*race.now && race.live) snprintf(line, sizeof line, "On now: %s", race.now);
-		else copy(line, sizeof line, "No race on right now");
-		centered(line, 101, 0.72f, DIM);
-		snprintf(line, sizeof line, *race.here ? "Here: %s" : "Nobody else is here yet", race.here);
-		centered(line, 122, 0.72f, DIM);
-		clip(0, 0, W, H);
-	}
-	for (int i = 0; i < 7; i++) {
-		at[i][0] = (W - wide) / 2; at[i][1] = 156 + i * 39; at[i][2] = wide; at[i][3] = 34;
-	}
-	int go = choose(pads, &on, 7, at, 0);
-	for (int i = 0; i < 7; i++)
-		centered(said[i], at[i][1] + 3, 0.92f, i == on ? BG : i == 0 && !reached ? DIM : FG);
-	if (go == 0 && reached) screen = PLAYERS;
-	if (go == 1) { pictures = !pictures; save_options(); }
-	if (go == 2) { sounds = !sounds; save_options(); play(&players[0], "yes"); }
-	if (go == 3) screen = CONTROLS;
-	if (go == 4) set_up();
-	if (go == 5) screen = SIZE;
-	return go == 6;
-}
-
-static void controls_frame(const Pad pads[4]) {
-	static const char *said[][2] = {{"Point and A", "follow a link"}, {"B", "back a page, if the race allows it"},
-		{"Up and Down", "scroll the page, or the menu that is open"}, {"Left", "contents, if the race allows them"}, {"Right", "where the others are"},
-		{"+", "this race: what to find, the rules, the vote"}, {"-", "settings: text size, colours, sounds"},
-		{"2", "your cards, in Foul play"}, {"1", "give up"}, {"HOME", "to the menu"}};
-	unsigned hit = 0;
-	centered("Controls", 42, 1.3f, FG);
-	for (int i = 0; i < 10; i++) {
-		text(said[i][0], W / 2 - 120 - measure(said[i][0], 0.8f), 92 + i * 29, 0.8f, LINK);
-		text(said[i][1], W / 2 - 104, 92 + i * 29, 0.8f, FG);
-	}
-	centered("The same button, Left, Right or B closes a menu again.", 386, 0.72f, DIM);
-	centered("A or B: back", 408, 0.72f, DIM);
-	for (int i = 0; i < 4; i++) hit |= pads[i].pressed;
-	if (hit & (B_A | B_B)) screen = MENU;
+	centred(F_UI, "The arrows change it, A keeps it, B leaves it.", 330, 16, DARK->dim);
 }
 
 static void size_frame(const Pad pads[4]) {
@@ -887,43 +983,70 @@ static void size_frame(const Pad pads[4]) {
 	edge_x = edge_x < 0 ? 0 : edge_x > W / 8 ? W / 8 : edge_x;
 	edge_y = edge_y < 0 ? 0 : edge_y > H / 8 ? H / 8 : edge_y;
 	box(edge_x, edge_y, W - 2 * edge_x, H - 2 * edge_y, GOOD);
-	box(edge_x + 4, edge_y + 4, W - 2 * edge_x - 8, H - 2 * edge_y - 8, BG);
-	centered("Screen size", 130, 1.4f, FG);
-	centered("Make the green frame just fit on your television.", 186, 0.8f, FG);
-	centered("Hold right for wider, left for narrower.", 224, 0.8f, DIM);
-	centered("Hold up for taller, down for shorter.", 250, 0.8f, DIM);
-	centered("You should see all four of its sides. A when it's right.", 288, 0.8f, DIM);
+	shade(edge_x + 4, edge_y + 4, W - 2 * edge_x - 8, H - 2 * edge_y - 8, 0x141c28ff, 0x0b1017ff);
+	float mid = W / 2.0f;
+	icon(I_TV, mid - 24, 84, 48, DARK->link);
+	centred(F_BIG, "Screen size", 136, 32, WHITE);
+	centred(F_BOLD, "Make the green frame just fit on your television", 186, 17, DARK->fg);
+	centred(F_UI, "Left and Right: narrower and wider", 226, 16, DARK->dim);
+	centred(F_UI, "Down and Up: shorter and taller", 250, 16, DARK->dim);
+	centred(F_UI, "You should see all four of its sides. A when it's right.", 290, 16, DARK->dim);
 	if (hit & (B_A | B_B)) {
 		snprintf(line, sizeof line, "%.1f %.1f", edge_x, edge_y);
 		save("screen.txt", line);
+		play(&players[0], "yes");
 		if (*server.host) screen = MENU; else set_up();
 	}
 }
 
+static void controls_frame(const Pad pads[4]) {
+	static const char *said[][2] = {{"A", "Follow a link, press a button"}, {"B", "Back a page, or close a menu"},
+		{"Up  Down", "Scroll the page or the menu"}, {"Left", "Contents, and find words"}, {"Right", "Where the others are"},
+		{"+", "This race: goal, rules, the vote"}, {"-", "Settings: text, colours, sounds"},
+		{"2", "Your cards, in Foul play"}, {"1", "Give up"}, {"HOME", "Back to the main menu"}};
+	unsigned hit = 0;
+	title("Controls", NULL);
+	float wide = 350, left = (W - wide * 2 - 14) / 2;
+	if (left < 30) { left = 30; wide = (W - 74) / 2.0f; }
+	for (int i = 0; i < 10; i++) {
+		float b[4] = {left + i % 2 * (wide + 14), 104 + i / 2 * 54, wide, 46}, w = measure(F_BOLD, said[i][0], 15) + 20;
+		if (w < 34) w = 34;
+		slab(b, 0, T_NONE, 0);
+		panel(b[0] + 9, b[1] + 9, w, 28, 7, 0xf2f5f8ff, 0xc5ced8ff, 0x8f9baaff);
+		text_mid(F_BOLD, said[i][0], b[0] + 9 + w / 2, b[1] + 12, 15, 0x1b232eff);
+		paragraph(F_UI, said[i][1], strlen(said[i][1]), b[0] + 20 + w, b[1] + 12, wide - w - 26, 15.5f, 1, DARK->fg);
+	}
+	centred(F_UI, "A or B: back", 386, 15, DARK->dim);
+	for (int i = 0; i < 4; i++) hit |= pads[i].pressed;
+	if (hit & (B_A | B_B)) { play(&players[0], "close"); screen = MENU; }
+}
+
 static void players_frame(const Pad pads[4]) {
 	static int on;
-	float at[4][4], wide = 130, gap = 16, x = (W - 4 * wide - 3 * gap) / 2;
+	static float lift[MOST];
+	float at[4][4], wide = 134, gap = 16, x = (W - 4 * wide - 3 * gap) / 2;
 	char digit[2] = "1";
 	unsigned hit = 0;
-	centered("How many are playing here?", 90, 1.3f, FG);
-	centered("Player 1 has the remote with the first light on, and so on.", 140, 0.75f, DIM);
+	title("How many are playing here?", "Player 1 has the remote with the first light on, and so on");
 	for (int i = 0; i < 4; i++) {
 		hit |= pads[i].pressed;
-		at[i][0] = x + i * (wide + gap); at[i][1] = 190; at[i][2] = wide; at[i][3] = 160;
+		at[i][0] = x + i * (wide + gap); at[i][1] = 142; at[i][2] = wide; at[i][3] = 190;
 	}
-	int go = choose(pads, &on, 4, at, 1);
+	int go = choose(pads, &on, 4, at, lift);
 	for (int n = 1; n <= 4; n++) {
-		float *b = at[n - 1], in[4];
+		float *b = at[n - 1], in[4], y = b[1] - lift[n - 1] * 4;
+		slab(b, lift[n - 1], n - 1 == on ? T_EASY : T_NONE, 0);
 		*digit = '0' + n;
-		text(digit, b[0] + (wide - measure(digit, 1.8f)) / 2, b[1] + 6, 1.8f, n - 1 == on ? BG : FG);
+		text_mid(F_BIG, digit, b[0] + wide / 2, y + 6, 52, WHITE);
 		/* How the screen will be shared, in small. */
 		for (int k = 0; k < n; k++) {
-			split(n, k, b[0] + 20, b[1] + 84, wide - 40, 60, 3, in);
-			box(in[0], in[1], in[2], in[3], n - 1 == on ? BG : COLORS[k]);
+			split(n, k, b[0] + 20, y + 80, wide - 40, 58, 4, in);
+			rounded(in[0], in[1], in[2], in[3], 4, COLORS[k], blend(COLORS[k], 0x000000ff, 0.35f));
 		}
+		for (int k = 0; k < n; k++) icon(I_PERSON, b[0] + wide / 2 - n * 11 + k * 22, y + 154, 22, pads[k].connected ? COLORS[k] : DARK->faint);
 	}
-	centered("B: back", 380, 0.75f, DIM);
-	if (hit & B_B) screen = MENU;
+	centred(F_UI, "A: go   B: back", 356, 15, DARK->dim);
+	if (hit & B_B) { play(&players[0], "close"); screen = MENU; }
 	if (go >= 0) { seated = go + 1; screen = GAME; }
 }
 
@@ -933,7 +1056,8 @@ static void leave_game(void) {
 		shut(p, 1);
 		/* Or everybody else would be waiting for somebody who has gone. */
 		if ((p->stage == RACE || p->stage == COUNT) && idle(&p->job)) leave(p, "quit");
-		p->stage = OFF; p->retry_at = 0; p->loading = 0; p->hit_n = p->news_n = 0; *p->race = *p->aim = 0;
+		p->stage = OFF; p->retry_at = 0; p->loading = 0; p->hit_n = p->news_n = p->keys = 0; *p->race = *p->aim = 0;
+		free(p->lobby); p->lobby = NULL;
 	}
 	seated = 0;
 	screen = MENU;
@@ -941,21 +1065,24 @@ static void leave_game(void) {
 
 /* ---- what lies over a page ---- */
 
-/* Everything black but around where they point. */
+/* Everything black but around where they point, and softer towards the edge. */
 static void darkness(Player *p, const Pad *pad) {
 	View *v = &p->v;
-	float r = v->h * 0.3f, x = v->x + v->w / 2, y = v->y + v->h * 0.45f;
-	if (r > 100) r = 100;
+	float r = v->h * 0.34f, x = v->x + v->w / 2, y = v->y + v->h * 0.45f;
+	if (r > 105) r = 105;
 	if (pad->aims) { x = pad->x; y = pad->y; }
-	for (int i = 0; i < 28; i++) {
-		float a = i * 0.224399f, b = (i + 1) * 0.224399f;
-		float c = cosf(a), s = sinf(a), d = cosf(b), t = sinf(b);
-		tri(x + c * r, y + s * r, x + c * 1800, y + s * 1800, x + d * 1800, y + t * 1800, 0x000000ff);
-		tri(x + c * r, y + s * r, x + d * 1800, y + t * 1800, x + d * r, y + t * r, 0x000000ff);
+	for (int ring = 0; ring < 5; ring++) {
+		float a = r * (0.72f + ring * 0.07f), b = ring == 4 ? 1800 : r * (0.72f + (ring + 1) * 0.07f);
+		uint32_t dark = fade(0x000000ff, (ring + 1) / 5.0f);
+		for (int i = 0; i < 28; i++) {
+			float c = cosf(i * 0.224399f), s = sinf(i * 0.224399f), d = cosf((i + 1) * 0.224399f), t = sinf((i + 1) * 0.224399f);
+			tri(x + c * a, y + s * a, x + c * b, y + s * b, x + d * b, y + t * b, dark);
+			tri(x + c * a, y + s * a, x + d * b, y + t * b, x + d * a, y + t * a, dark);
+		}
 	}
 }
 
-static float splat_size(const View *v) { return 0.95f * sqrtf((float)v->w * v->h) / 2; }
+static float splat_size(const View *v) { return 0.95f * sqrtf(v->w * v->h) / 2; }
 
 static void splat(float x, float y, float size, float turn, uint32_t color) {
 	static const float R[20] = {84, 72, 98, 70, 80, 90, 72, 100, 74, 84, 94, 70, 82, 98, 72, 88, 76, 96, 70, 86};
@@ -972,47 +1099,189 @@ static void tomato(Player *p, const Hit *h) {
 	View *v = &p->v;
 	float left = h->until ? (int32_t)(h->until - now_ms()) / 1000.0f : 40, new = (now_ms() - h->landed) / 180.0f;
 	float size = splat_size(v) * (0.6f + 0.4f * left / 40) * (new < 1 ? 2.2f - 1.2f * new : 1);
-	float x = v->x + h->x * v->w, y = v->y + HEAD_H + h->y * (v->h - HEAD_H) + (1 - left / 40) * v->h * 0.12f;
+	float x = v->x + h->x * v->w, y = v->y + h->y * v->h + (1 - left / 40) * v->h * 0.12f;
 	uint32_t see = left < 4 ? left < 0 ? 0 : (uint32_t)(left / 4 * 255) : 255;
 	/* It runs down the glass as it goes. */
 	for (int i = -1; i < 2; i++) {
 		float d = size * (0.7f + (40 - left) / 40 * (0.5f + 0.2f * i));
-		box(x + i * size * 0.35f - 4, y, 9, d, 0xb3201a00 | see);
+		rounded(x + i * size * 0.35f - 5, y, 10, d, 5, 0xb3201a00 | see, 0xb3201a00 | see);
 	}
+	splat(x + 3, y + 4, size, 0, see / 3);
 	splat(x, y, size, 0, 0xb3201a00 | see);
 	splat(x, y, size * 0.76f, 0.1f, 0xdc3a2c00 | see);
 	splat(x, y, size * 0.46f, 0.45f, 0xef6a4c00 | see);
 	for (int i = 0; i < 6; i++) splat(x + cosf(i * 1.05f) * size * 0.26f, y + sinf(i * 1.05f) * size * 0.2f, size * 0.05f, i, 0xf6d98a00 | see);
+	stroke(x - size * 0.42f, y - size * 0.25f, x - size * 0.2f, y - size * 0.47f, 4, 0xff9d8600 | see);
 }
 
 static int under_tomato(Player *p, const Pad *pad) {
 	Hit *h = has(p, TOMATO);
 	if (!h) return 0;
 	float left = (int32_t)(h->until - now_ms()) / 1000.0f, r = splat_size(&p->v) * 0.72f * (0.6f + 0.4f * left / 40);
-	float x = pad->x - p->v.x - h->x * p->v.w, y = pad->y - p->v.y - HEAD_H - h->y * (p->v.h - HEAD_H);
+	float x = pad->x - p->v.x - h->x * p->v.w, y = pad->y - p->v.y - h->y * p->v.h;
 	return x * x + y * y < r * r;
+}
+
+/* A card held up in front of whoever it hit. */
+static void splash(Player *p) {
+	float t = (now_ms() - p->splash_at) / 1100.0f;
+	if (!p->splash_at || t >= 1 || p->splash < 0) return;
+	float come = ease(t * 4), go = t > 0.75f ? (t - 0.75f) * 4 : 0, size = 74 * (1.9f - 0.9f * come), see = come * (1 - go);
+	float x = p->v.x + p->v.w / 2, y = p->v.y + p->v.h / 2 - go * 40;
+	icon(S_GLOW, x - size * 1.4f, y - size * 1.4f, size * 2.8f, fade(0xffffffff, 0.22f * see));
+	panel(x - size * 0.72f, y - size * 0.8f, size * 1.44f, size * 1.6f, 12, fade(0x47306bff, see), fade(0x251b3aff, see), fade(0xd2a8ffff, see));
+	art(p->splash, x - size / 2, y - size / 2, size, see);
+}
+
+static void confetti(Player *p) {
+	static const uint32_t PAPER[6] = {0xf97583ff, 0x79c0ffff, 0x7ee787ff, 0xffa657ff, 0xd2a8ffff, 0xf2cc60ff};
+	float t = (now_ms() - p->won_at) / 1000.0f;
+	if (!p->won_at || t > 5) return;
+	for (int i = 0; i < 70; i++) {
+		float a = i * 2.399f, speed = 60 + i * 37 % 90, x = p->v.x + p->v.w * (0.5f + 0.5f * sinf(a * 7)) + sinf(t * 2 + i) * 14;
+		float y = p->v.y - 30 - i * 13 % 160 + t * speed + t * t * 14, turn = t * (3 + i % 5) + i, c = cosf(turn) * 5, s = sinf(turn) * 5;
+		uint32_t color = fade(PAPER[i % 6], t > 4 ? 5 - t : 1);
+		tri(x - c, y - s, x + c, y + s, x + s * 0.5f + c, y - c * 0.5f + s, color);
+		tri(x - c, y - s, x + s * 0.5f + c, y - c * 0.5f + s, x + s * 0.5f - c, y - c * 0.5f - s, color);
+	}
+}
+
+static void toast(Player *p, const char *s, float in, uint32_t color) {
+	float px = 14, room = p->w - 46, wide = measure(F_BOLD, s, px);
+	int lines = 1, n = strlen(s);
+	if (wide > room) { wide = room; lines = paragraph(F_BOLD, s, n, 0, 0, room, px, 4, 0); }
+	float high = lines * LINE(px) + 12, x = p->x + (p->w - wide) / 2, y = p->y + p->h - high - 9 + (1 - in) * 30;
+	/* Out of the way of a menu, and of the keyboard. */
+	if (p->menu || p->keys) y = p->y + HEAD + 5 - (1 - in) * 30;
+	shadow(x - 13, y, wide + 26, high, 0.5f * in);
+	panel(x - 13, y, wide + 26, high, lines > 1 ? 10 : high / 2, fade(0x24303eff, in), fade(0x18212cff, in), fade(color, in));
+	paragraph(F_BOLD, s, n, x, y + 5, wide + 1, px, 4, fade(DARK->fg, in));
+}
+
+/* ---- the keyboard ---- */
+
+static const char *ROWS[4] = {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm'.,"};
+
+static void look_for(Player *p) {
+	p->found = page_find(p->v.page, p->typed);
+	p->found_at = 0;
+	if (p->found) view_found(&p->v, 0);
+}
+
+static void close_keys(Player *p) {
+	if (p->keys == FIND && p->v.page) page_find(p->v.page, "");
+	p->keys = NO_KEYS;
+	play(p, "close");
+}
+
+static void found_step(Player *p, int by) {
+	if (!p->found) { play(p, "no"); return; }
+	p->found_at = (p->found_at + by + p->found) % p->found;
+	view_found(&p->v, p->found_at);
+	play(p, "tick");
+}
+
+/* `key`: a character, or one of the wide ones underneath. */
+enum { K_SPACE = 1000, K_DELETE, K_BACK, K_ON, K_DONE };
+
+static void type(Player *p, int key) {
+	int n = strlen(p->typed);
+	if (key < 1000 || key == K_SPACE) {
+		if (n >= (p->keys == NAME ? 23 : 38) || (key == K_SPACE && !n)) { play(p, "no"); return; }
+		/* A name starts with a big letter, and so does each part of it. */
+		if (p->keys == NAME && key >= 'a' && key <= 'z' && (!n || p->typed[n - 1] == ' ')) key -= 32;
+		p->typed[n] = key == K_SPACE ? ' ' : key; p->typed[n + 1] = 0;
+	} else if (key == K_DELETE) { if (n) p->typed[n - 1] = 0; }
+	else if (key == K_BACK || key == K_ON) { found_step(p, key == K_ON ? 1 : -1); return; }
+	else if (p->keys == NAME && n) {
+		char what[200] = "what=name&name=";
+		escape(what + 15, sizeof what - 15, p->typed);
+		menu_ask(p, what, 0);
+		p->keys = NO_KEYS;
+		return;
+	} else { close_keys(p); return; }
+	play(p, "click");
+	if (p->keys == FIND) look_for(p);
+}
+
+static void keyboard(Player *p, const Pad *pad, uint32_t color) {
+	const Look *look = &LOOKS[p->theme == 1];
+	float in = ease((now_ms() - p->keys_at) / 200.0f), high = keys_high(p), x = p->x + 4, wide = p->w - 8;
+	float y = p->y + p->h - 3 - high * in, gap = 3, key_h = (high - 30 - 6 * gap) / 5, key_w = (wide - 12 - 9 * gap) / 10, px = key_h * 0.62f;
+	if (px > 18) px = 18;
+	clip(p->x + 2, p->y + HEAD, p->w - 4, p->h - HEAD - 2);
+	panel(p->x + 2, y, p->w - 4, high + 4, 9, look->panel, look->bg, fade(color, 0.6f));
+	/* What has been typed, with a line that blinks after it. */
+	panel(x + 6, y + 5, wide - 12, 22, 6, look->sunken, look->sunken, look->line);
+	icon(p->keys == FIND ? I_SEARCH : I_PERSON, x + 11, y + 8, 16, look->dim);
+	float end = text(F_BOLD, *p->typed ? p->typed : "", x + 33, y + 6, 14.5f, look->fg);
+	if (!*p->typed) text(F_UI, p->keys == FIND ? "Words to find on this page" : "Your name", x + 36, y + 6, 14.5f, look->faint);
+	if (now_ms() / 450 % 2) box(end + 1, y + 9, 1.5f, 14, color);
+	if (p->keys == FIND && *p->typed) {
+		char s[40];
+		snprintf(s, sizeof s, p->found ? "%d of %d" : "nowhere", p->found_at + 1, p->found);
+		text(F_BOLD, s, x + wide - 14 - measure(F_BOLD, s, 13), y + 7, 13, p->found ? look->dim : BAD);
+	}
+	int press = 0;
+	for (int row = 0; row < 5; row++) {
+		static const struct { int key, shape; const char *name; float part; } WIDE[2][5] = {
+			{{K_SPACE, -1, "Space", 0.34f}, {K_DELETE, I_DELETE, "", 0.14f}, {K_BACK, I_UP, "", 0.14f}, {K_ON, I_DOWN, "", 0.14f}, {K_DONE, -1, "Close", 0.24f}},
+			{{K_SPACE, -1, "Space", 0.46f}, {K_DELETE, I_DELETE, "", 0.20f}, {K_DONE, -1, "OK", 0.34f}, {0}, {0}}};
+		float at = x + 6, top = y + 31 + row * (key_h + gap);
+		for (int i = 0; i < (row < 4 ? 10 : 5); i++) {
+			int key = row < 4 ? ROWS[row][i] : WIDE[p->keys == NAME][i].key;
+			if (!key) break;
+			float w = row < 4 ? key_w : (wide - 12 + gap) * WIDE[p->keys == NAME][i].part - gap;
+			int hot = pad->aims && pad->x >= at && pad->x < at + w + gap && pad->y >= top && pad->y < top + key_h + gap;
+			Tone t = tone_of(key == K_DONE ? T_MAIN : hot ? T_EASY : T_NONE, look);
+			panel(at, top - hot, w, key_h, 5, t.top, t.bottom, hot ? t.accent : t.line);
+			char s[8] = {key < 1000 ? key : 0};
+			const char *name = row < 4 ? s : WIDE[p->keys == NAME][i].name;
+			if (row == 4 && WIDE[p->keys == NAME][i].shape >= 0) icon(WIDE[p->keys == NAME][i].shape, at + w / 2 - px * 0.6f, top + key_h / 2 - px * 0.6f - hot, px * 1.2f, t.fg);
+			else text_mid(F_BOLD, name, at + w / 2, top + key_h / 2 - px * 0.67f - hot, px, t.fg);
+			if (hot && pad->pressed & B_A) press = key;
+			at += w + gap;
+		}
+	}
+	clip(0, 0, W, H);
+	if (press) type(p, press);
 }
 
 /* ---- one player ---- */
 
 static void heading(Player *p, int connected) {
-	View *v = &p->v;
-	const Look *look = &LOOKS[p->theme];
+	const Look *look = &LOOKS[p->theme == 1];
 	char right[90] = "";
-	float y = v->y + 3, x = v->x + 6, edge = v->x + v->w - 6;
+	float y = p->y + 5, x = p->x + 9, edge = p->x + p->w - 9, px = 14;
 	if (p->stage == RACE) {
 		float s = elapsed(p);
 		if (p->ends > 0) s = p->ends > s ? p->ends - s : 0;
-		snprintf(right, sizeof right, "%s  %d:%02d%s", p->score, (int)s / 60, (int)s % 60, p->ends > 0 ? " left" : "");
-		edge -= measure(right, FINE);
-		text(right, edge, y, FINE, look->dim);
+		int late = p->ends > 0 && s < 30;
+		snprintf(right, sizeof right, "%d:%02d", (int)s / 60, (int)s % 60);
+		edge -= measure(F_BOLD, right, px);
+		text(F_BOLD, right, edge, y, px, late ? BAD : look->fg);
+		edge -= 17;
+		icon(p->ends > 0 ? I_WAIT : I_TIMER, edge, y + 2, 14, late ? BAD : look->dim);
+		edge -= measure(F_UI, p->score, px) + 9;
+		text(F_UI, p->score, edge, y, px, look->dim);
 	}
-	clip(v->x, v->y, edge - v->x - 4, HEAD_H);
-	if (p->loading && p->stage == RACE && now_ms() - p->load_at > 300) text("Loading...", x, y, FINE, look->dim);
-	else if (p->stage == RACE || p->stage == COUNT) {
-		if (p->stage == RACE && *p->back) { x = text(p->back, x, y, FINE, look->link); x += 8; }
-		text(p->goal, x, y, FINE, look->fg);
-	} else text(connected ? *p->shown ? p->shown : p->name : "Press a button on this player's remote", x, y, FINE, connected ? look->fg : look->dim);
+	clip(p->x, p->y, edge - p->x - 6, HEAD);
+	if (p->loading && p->stage == RACE && now_ms() - p->load_at > 250) {
+		/* A ring of dots going round, because a shape can't be turned. */
+		for (int i = 0; i < 8; i++) {
+			float a = i * 0.7854f, on = (now_ms() / 90 + 8 - i) % 8 / 8.0f;
+			icon(S_ROUND, x + 6 + cosf(a) * 6, y + 7 + sinf(a) * 6, 3.4f, fade(look->link, 1 - on));
+		}
+		text(F_UI, "Loading...", x + 22, y, px, look->dim);
+	} else if (p->stage == RACE || p->stage == COUNT) {
+		if (p->stage == RACE && *p->back) x = pill(p->back, x - 3, y - 0.5f, 12, look->sunken, look->line, look->link) + 7;
+		int rabbit = !strcmp(race.kind, "rabbit"), hunt = !strcmp(race.kind, "scavenger");
+		art(rabbit ? art_named("rabbit", 6) : hunt ? art_named("map", 3) : art_named("target", 6), x, y + 1, 16, 1);
+		paragraph(F_BOLD, p->goal, strlen(p->goal), x + 21, y, edge - x - 32, px, 1, look->fg);
+	} else {
+		icon(I_PERSON, x - 1, y + 1, 17, connected ? COLORS[p->number] : look->faint);
+		text(F_BOLD, connected ? *p->shown ? p->shown : p->name : "Press a button on this player's remote", x + 21, y, px, connected ? look->fg : look->dim);
+	}
 	clip(0, 0, W, H);
 }
 
@@ -1023,6 +1292,11 @@ static void buttons(Player *p, unsigned hit) {
 	for (int i = 0; i < 6; i++) if (hit & opens[i].button) which = opens[i].menu;
 	if (*p->aim) {
 		if (hit & B_B) { *p->aim = 0; play(p, "close"); tell(p, "You still have it"); }
+		return;
+	}
+	if (p->keys) {
+		if (hit & B_B) close_keys(p);
+		else if (p->keys == FIND && hit & (B_LEFT | B_RIGHT)) found_step(p, hit & B_RIGHT ? 1 : -1);
 		return;
 	}
 	/* What covers a page can't be closed, only dealt with or looked past. */
@@ -1043,18 +1317,21 @@ static void buttons(Player *p, unsigned hit) {
 static void aiming(Player *p, const Pad *pad) {
 	View *v = &p->v;
 	float x = pad->aims ? pad->x : v->x + v->w / 2, y = pad->aims ? pad->y : v->y + v->h / 2;
-	int inside = x > v->x && x < v->x + v->w && y > v->y + HEAD_H && y < v->y + v->h;
-	clip(v->x + 2, v->y + HEAD_H, v->w - 4, v->h - HEAD_H - 2);
-	box(v->x, v->y, v->w, v->h, 0x000000a0);
-	if (inside) splat(x, y, splat_size(v), 0, 0xdc3a2c90);
+	int inside = x > v->x && x < v->x + v->w && y > v->y && y < v->y + v->h;
+	/* Their screen: a page with lines on it. */
+	clip(v->x, v->y, v->w, v->h);
+	box(v->x, v->y, v->w, v->h, DARK->bg);
+	for (int i = 0; i < 40; i++) rounded(v->x + 14, v->y + 14 + i * 17, (v->w - 28) * (0.72f + (i * 37 % 28) / 100.0f), 8, 4, DARK->sunken, DARK->sunken);
+	if (inside) splat(x, y, splat_size(v), 0, 0xdc3a2ca0);
+	art(art_named("tomato", 6), x - 17, y - 17 + sinf(now_ms() / 150.0f) * 2, 34, 1);
 	clip(0, 0, W, H);
-	toast(v, "Their screen. Point at where it should land and press A. B: keep it.", BAD);
+	toast(p, "This is their screen. Where should it land? A throws it, B keeps it.", 1, BAD);
 	if (!(pad->pressed & B_A) || !inside) return;
 	char what[700];
 	/* Without the mark that it had to be aimed. */
 	char *mark = strstr(p->aim, "&aim=1");
 	if (mark) memmove(mark, mark + 6, strlen(mark + 6) + 1);
-	snprintf(what, sizeof what, "%s&x=%.3f&y=%.3f", p->aim, (x - v->x) / v->w, (y - v->y - HEAD_H) / (v->h - HEAD_H));
+	snprintf(what, sizeof what, "%s&x=%.3f&y=%.3f", p->aim, (x - v->x) / v->w, (y - v->y) / v->h);
 	*p->aim = 0;
 	play(p, "throw");
 	menu_ask(p, what, 0);
@@ -1076,72 +1353,97 @@ static void act(Player *p, const Pad *pad, int link) {
 	}
 }
 
+static void counting_down(Player *p, int waits, uint32_t color) {
+	View *v = &p->v;
+	const Look *look = &LOOKS[p->theme == 1];
+	char line[20];
+	uint32_t until = waits ? p->hold_until : p->count_until;
+	int left = later(until) ? (until - now_ms() + 999) / 1000 : 0;
+	float mid = v->x + v->w / 2, y = v->y + v->h / 2 - 66, pop = 1;
+	box(v->x, v->y, v->w, v->h, look->bg);
+	if (left != p->counted) { p->counted = left; p->count_at = now_ms(); if (left) play(p, "tick"); }
+	pop = 1 + 0.5f * (1 - ease((now_ms() - p->count_at) / 260.0f));
+	icon(S_GLOW, mid - 110, y - 72, 220, fade(color, 0.16f));
+	if (left) snprintf(line, sizeof line, "%d", left); else copy(line, sizeof line, "...");
+	text_mid(F_BIG, line, mid, y - 8 - 30 * (pop - 1), 74 * pop, color);
+	text_mid(F_BOLD, race.start, mid, y + 82, 17, look->fg);
+	toast(p, waits ? "You're in the lead, so you start a little later" : p->brief, 1, color);
+}
+
 static void player_frame(Player *p, const Pad *pad) {
 	View *v = &p->v;
 	uint32_t color = COLORS[p->number];
-	char line[320];
+	const Look *page = &LOOKS[p->theme], *around = &LOOKS[p->theme == 1];
 	if (p->stage == OFF && reached && idle(&p->job)) join(p);
 	if (p->stage == COUNT && !later(p->count_until) && !p->loading) {
 		p->stage = RACE;
+		v->born = now_ms();
 		if (!p->clocked) p->started = now_ms();
 		if (later(p->hold_until)) p->hold_until = now_ms() + (p->hold_until - p->count_until);
 		play(p, "go");
 		tell_view(p);
 	}
-	if (p->stage == OFF || p->stage == LOBBY || p->stage == DONE) between(p);
-
 	int racing = p->stage == RACE, waits = racing && later(p->hold_until), counting = p->stage == COUNT || waits;
+	if (!racing && !counting) between(p);
+
 	Hit *cover = racing ? has(p, COVERS) : NULL;
-	if (cover && p->menu == NO_MENU && strcmp(cover->id, p->rid) && !*p->aim) open_menu(p, COVER);
+	if (cover && p->menu == NO_MENU && strcmp(cover->id, p->rid) && !*p->aim) { p->keys = NO_KEYS; open_menu(p, COVER); }
 	if (p->menu == COVER && !cover) shut(p, 0);
 	if (pad->pressed && !counting) buttons(p, pad->pressed);
+	if (*p->gold && racing && p->gold_page != page_number(v->page) && v->page && !p->loading) { p->gold_page = page_number(v->page); page_gold(v->page, p->gold); }
 	int free = p->menu == NO_MENU && !*p->aim;
+
+	shadow(p->x, p->y, p->w, p->h, 0.55f);
+	/* What isn't an article is ours, and is never white because the article is. */
+	const Look *look = p->doc ? around : page;
+	panel(p->x, p->y, p->w, p->h, 10, color, color, color);
+	rounded(p->x + 2, p->y + 2, p->w - 4, p->h - 4, 8, around->sunken, look->bg);
+	box(p->x + 2, p->y + HEAD, p->w - 4, p->h - HEAD - 10, look->bg);
+	rounded(p->x + 2, p->y + HEAD, p->w - 4, p->h - HEAD - 2, 8, look->bg, look->bg);
+	shade(p->x + 2, p->y + 12, p->w - 4, HEAD - 12, around->panel, around->sunken);
+	rounded(p->x + 2, p->y + 2, p->w - 4, 20, 8, around->panel, around->panel);
 
 	Pad still = *pad;
 	if (!free) { still.held = still.pressed = 0; still.aims = 0; }
 	int busy = counting || p->loading;
 	unsigned fx = racing ? effects(p) : 0;
-	int link = view_frame(v, &still, color, &LOOKS[p->theme], fx & 0x3ff, busy);
+	int link = -1;
+	if (!counting) link = view_frame(v, &still, look, fx & 0x3ff, busy);
 
-	clip(v->x + 2, v->y + HEAD_H, v->w - 4, v->h - HEAD_H - 2);
+	clip(v->x, v->y, v->w, v->h);
 	Hit *t = racing ? has(p, TOMATO) : NULL;
-	if (t) tomato(p, t);
 	if (fx & TORCH && !counting) darkness(p, pad);
+	if (t) tomato(p, t);
+	if (counting) counting_down(p, waits, color);
+	if (!racing) confetti(p);
+	clip(v->x, v->y, v->w, v->h);
+	if (racing) splash(p);
 	if (later(p->flash_until)) box(v->x, v->y, v->w, v->h, 0xffffff00 | (uint32_t)((p->flash_until - now_ms()) * 255 / 500));
 	clip(0, 0, W, H);
-
-	if (counting) {
-		uint32_t until = waits ? p->hold_until : p->count_until;
-		int left = later(until) ? (until - now_ms() + 999) / 1000 : 0;
-		box(v->x + 2, v->y + HEAD_H, v->w - 4, v->h - HEAD_H - 2, LOOKS[p->theme].bg);
-		if (left) snprintf(line, sizeof line, "%d", left); else copy(line, sizeof line, "...");
-		text(line, v->x + (v->w - measure(line, 2.4f)) / 2, v->y + v->h / 2 - 58, 2.4f, color);
-		text(race.start, v->x + (v->w - measure(race.start, 0.72f)) / 2, v->y + v->h / 2 + 8, 0.72f, LOOKS[p->theme].dim);
-		toast(v, waits ? "You're in the lead, so you start a little later" : p->brief, color);
-		if (left != p->counted && left) play(p, "tick");
-		p->counted = left;
-	}
 	heading(p, pad->connected);
 
+	if (p->keys) keyboard(p, pad, color);
 	if (*p->aim) aiming(p, pad);
 	else if (p->menu) {
 		place_menu(p);
 		View *m = &p->m;
-		float in = (now_ms() - p->opened) / 130.0f;
-		if (p->menu != CONTENTS && p->menu != WHO) box(v->x + 2, v->y + HEAD_H, v->w - 4, v->h - HEAD_H - 2, 0x00000080);
-		if (in < 1) {
-			/* It slides in from the side it belongs to. */
-			float w = m->w * in;
-			box(p->menu == WHO ? m->x + m->w - w : p->menu == CONTENTS ? m->x : m->x + (m->w - w) / 2, m->y, w, m->h, color);
-		} else {
-			int press = view_frame(m, pad, color, &LOOKS[p->theme], 0, p->menu_waits);
-			clip(0, 0, W, H);
-			if (!m->page) text("...", m->x + 12, m->y + 8, 0.8f, LOOKS[p->theme].dim);
-			else if (press >= 0) {
-				char to[600];
-				link_name(m->page, press, to, sizeof to);
-				follow(p, to, 1);
-			}
+		float in = ease((now_ms() - p->opened) / 220.0f);
+		clip(m->cut_x, m->cut_y, m->cut_w, m->cut_h);
+		box(m->cut_x, m->cut_y, m->cut_w, m->cut_h, fade(0x05080cff, 0.62f * in));
+		shadow(m->x, m->y, m->w, m->h, 0.6f);
+		panel(m->x, m->y, m->w, m->h, 10, blend(around->panel, around->bg, 0.35f), around->bg, fade(color, 0.75f));
+		View inner = *m;
+		/* In from its frame, so that nothing touches the round corners. */
+		m->y += 3; m->h -= 6;
+		int press = view_frame(m, pad, around, 0, p->menu_waits && m->page);
+		m->y = inner.y; m->h = inner.h;
+		clip(0, 0, W, H);
+		if (!m->page) for (int i = 0; i < 3; i++)
+			icon(S_ROUND, m->x + m->w / 2 - 20 + i * 15, m->y + m->h / 2 - 5, 9, fade(color, 0.3f + 0.7f * fabsf(sinf(now_ms() / 260.0f + i * 0.7f))));
+		if (press >= 0) {
+			char to[600];
+			link_name(m->page, press, to, sizeof to);
+			follow(p, to, 1);
 		}
 	}
 	if (p->news_n) {
@@ -1151,7 +1453,8 @@ static void player_frame(Player *p, const Pad *pad) {
 			p->news_n--;
 			p->news_from = now_ms();
 		}
-		if (p->news_n && !*p->aim) toast(v, p->news[0], color);
+		float age = (now_ms() - p->news_from) / 180.0f, over = p->news_n == 1 ? (3500.0f - (now_ms() - p->news_from)) / 180 : 1;
+		if (p->news_n && !*p->aim && !counting) toast(p, p->news[0], ease(age < over ? age : over), color);
 	}
 	act(p, &still, busy ? -1 : link);
 	keep_menu(p);
@@ -1161,12 +1464,17 @@ static void player_frame(Player *p, const Pad *pad) {
 static void game_screen(const Pad pads[4]) {
 	char line[260];
 	arrange();
-	if (later(quit_until)) copy(line, sizeof line, "Press HOME again to give up and leave");
+	int asks = later(quit_until);
+	if (asks) copy(line, sizeof line, "Press HOME again to give up and leave");
 	else if (reached) copy(line, sizeof line, place());
 	else snprintf(line, sizeof line, "No answer from %s", place());
-	text("WikiRace", edge_x + 4, edge_y, FINE, LINK);
-	centered(line, edge_y, FINE, reached && !later(quit_until) ? FG : BAD);
-	text("HOME: menu", W - edge_x - 4 - measure("HOME: menu", FINE), edge_y, FINE, DIM);
+	art(art_named("globe", 5), edge_x + 3, edge_y, 17, 1);
+	text(F_BOLD, "WikiRace", edge_x + 25, edge_y - 1, 15, WHITE);
+	float w = measure(F_BOLD, line, 13.5f), x = (W - w) / 2;
+	icon(S_ROUND, x - 13, edge_y + 6, 7, reached && !asks ? GOOD : BAD);
+	text(F_BOLD, line, x, edge_y, 13.5f, reached && !asks ? DARK->fg : 0xff9b95ff);
+	w = measure(F_UI, "HOME: menu", 13.5f);
+	text(F_UI, "HOME: menu", W - edge_x - 4 - w, edge_y, 13.5f, DARK->dim);
 	for (int i = 0; i < seated; i++) player_frame(&players[i], &pads[i]);
 }
 
@@ -1183,7 +1491,7 @@ void game_init(const Saved *saved, int width, int height) {
 		int n = strcspn(name, "\t\r\n");
 		if (n) { snprintf(p->name, sizeof p->name, "%.*s", n, name); p->guest = 0; }
 		name += n + (name[n] == '\t');
-		p->v.size = 0.72f;
+		p->v.size = 15;
 		spawn(work, &p->job);
 		spawn(work, &p->menu_job);
 		spawn(work, &p->picture_job);
@@ -1226,7 +1534,7 @@ int game_frame(const Pad pads[4]) {
 	} else if (home) quit = 1;
 
 	clip(0, 0, W, H);
-	if (screen != GAME) box(0, 0, W, H, BG);
+	backdrop();
 	switch (screen) {
 	case MENU: quit |= menu_frame(pads); break;
 	case ADDRESS: setup_frame(pads); break;
@@ -1236,5 +1544,6 @@ int game_frame(const Pad pads[4]) {
 	default: game_screen(pads);
 	}
 	arrows(pads);
+	for (int i = 0; i < 4; i++) sound_step(&players[i]);
 	return quit;
 }

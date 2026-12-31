@@ -11,6 +11,7 @@ Set WIKIRACE_SHOTS to a folder to keep pictures. Prints PASS/FAIL per check and
 exits non-zero on failure.
 """
 import os
+import resource
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,13 @@ import wikirace as w  # noqa: E402
 A, UP, DOWN, LEFT, RIGHT, PLUS, MINUS, B, ONE, TWO, HOME = (1 << i for i in range(11))
 JOIN, PICTURES, SOUNDS, CONTROLS, SERVER, SIZE, LEAVE = range(7)
 NO_MENU, CONTENTS, WHO, THIS_RACE, SETTINGS, CARDS, COVER, QUIT, NAMES = range(9)
+# The address sanitizer reserves tens of gigabytes that WSL 1 really takes from
+# Windows, so four of them at once leave nothing for anybody else. It is only
+# used when asked for, on one part at a time: WII_MEMORY=1 ... cards
+CHECKS = ["-fsanitize=address,undefined"] if os.environ.get("WII_MEMORY") and len(sys.argv) > 1 else ["-fsanitize=undefined"]
+# Whatever goes wrong in here stays in here: the app gets 2 GB and no more.
+if not os.environ.get("WII_MEMORY"):
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
 SHOTS = os.environ.get("WIKIRACE_SHOTS")
 WORDS = " ".join("Some words to fill the page up with, number %d." % i for i in range(120))
 PAGES = {"Moon": ["Earth", "Sun", 'Caf\u00e9 "X" & co'], "Sun": ["Moon", "Earth"], "Earth": ["Moon"],
@@ -87,15 +95,17 @@ server = serve()
 PORT = server.server_address[1]
 program = os.path.join(tempfile.mkdtemp(prefix="wii-"), "wii_host")
 subprocess.run(["gcc", "-std=gnu2x", "-g", "-O1", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Wno-format-truncation",
-                "-fsanitize=address,undefined", "-I", os.path.join(ROOT, "wii", "source"), "-o", program,
+                *CHECKS, "-I", os.path.join(ROOT, "wii", "source"), "-o", program,
                 os.path.join(HERE, "wii_host.c"), os.path.join(ROOT, "wii", "source", "net.c"), "-lpthread", "-lm"], check=True)
 
 
 class App:
     def __init__(self, server, wide=854, edges="40 20", names=""):
-        self.p = subprocess.Popen([program, os.path.join(ROOT, "wii", "data", "font.bin"), server, str(wide), edges, names],
+        self.wide = wide
+        self.p = subprocess.Popen([program, os.path.join(ROOT, "wii", "data"), server, str(wide), edges, names],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
-                                  env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+                                  env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0", MALLOC_CHECK_="3", MALLOC_PERTURB_="165",
+                                           UBSAN_OPTIONS="halt_on_error=1"))
 
     def do(self, line, answers=0):
         self.p.stdin.write(line + "\n")
@@ -127,23 +137,17 @@ class App:
         return found == "1"
 
     def menu(self, item):
-        """Goes down the menu with the arrows. The menu remembers where it was, and so does this."""
+        """Points at a box of the main menu and presses A."""
         assert self.say()[0][1] == "menu", self.say()[0]
-        for _ in range((item - self.at) % 7):
-            self.press(0, DOWN)
-        self.at = item
-        self.press(0, A)
-
-    at = 0
+        left = (self.wide - 540) / 2
+        x, y = (self.wide / 2, 200) if item == JOIN else (left + 86 + (item - 1) % 3 * 184, 285 + (item - 1) // 3 * 88)
+        self.do("aim 0 %d %d" % (x, y))
+        return self.press(0, A)
 
     def play(self, n):
         self.menu(JOIN)
-        for _ in range((n - 1 - self.chosen) % 4):
-            self.press(0, RIGHT)
-        self.chosen = n - 1
+        self.do("aim 0 %d 230" % ((self.wide - 584) / 2 + (n - 1) * 150 + 67))
         self.press(0, A)
-
-    chosen = 0
 
     def shot(self, name):
         if SHOTS:
@@ -197,11 +201,28 @@ def races():
     app.until("three are seated without another press", on("lobby", 0, 1, 2))
     app.until("as guests", lambda top, p: [x["name"] for x in p[:3]] == ["Wii 1", "Wii 2", "Wii 3"])
     app.click(0, "*names")
-    app.until("the names of everybody who has raced are there to pick", shows(0, NAMES, "Marek"))
+    app.until("the names of everybody who has raced are there to pick", shows(0, NAMES, "Marek", "Type a name"))
     app.shot("names")
     app.click(0, "*do:what=name&name=Marek")
     app.until("picking one is being them", lambda top, p: p[0]["name"] == "Marek" and p[0]["menu"] == "0")
     app.until("and it is remembered", lambda top, p: top[3] == "players.txt" or "Marek" in p[0]["page"])
+    app.click(1, "*names")
+    app.until("a new name can be typed", shows(1, NAMES, "Type a name"))
+    app.click(1, "*keys name")
+    app.do("type 1 zoe b")
+    app.do("run 250")
+    app.shot("keys-name")
+    check("with big letters where they belong", app.say()[1][1]["shows"] == "Zoe B")
+    app.do("enter 1")
+    app.until("and is theirs", lambda top, p: p[1]["name"] == "Zoe B" and not me(1).guest)
+    app.click(1, "*names")
+    app.until("a guest again", shows(1, NAMES, "A guest"))
+    app.click(1, "*do:what=name&guest=1")
+    app.until("is Wii 2", lambda top, p: p[1]["name"] == "Wii 2")
+    app.click(0, "*do:what=ready")
+    app.until("ready is said to everybody", lambda top, p: "Ready!" in p[0]["page"] and "+Ready" in p[1]["page"])
+    check("on the server too", me(0).ready and not me(1).ready)
+    app.shot("lobby")
     check("so their scores count", me(0).name == "Marek" and not me(0).guest)
 
     # ---- a race with everything allowed ----
@@ -211,7 +232,7 @@ def races():
     app.shot("count")
     app.until("and counts down to the page", on("race", 0, 1, 2))
     app.do("hold 1 %d" % DOWN)
-    app.until("holding down scrolls that page and nobody else's", lambda top, p: float(p[1]["at"]) > 20 and p[0]["at"] == "0")
+    app.until("holding down scrolls that page and nobody else's", lambda top, p: float(p[1]["at"]) > 150 and p[0]["at"] == "0")
     app.do("hold 1 0")
     app.until("the picture is fetched and shown", lambda top, p: p[0]["pictures"] == "1" and p[1]["drawn"] == "1")
     app.shot("picture")
@@ -224,25 +245,40 @@ def races():
     app.do("run 60")
     top, players = app.say()
     check("a chapter goes there and closes it", players[0]["menu"] == "0" and float(players[0]["at"]) > 100, players[0])
+    app.press(0, LEFT)
+    app.until("left has finding words too", shows(0, CONTENTS, "Find words on this page"))
+    app.click(0, "*keys 1")
+    app.do("type 0 number 7")
+    app.do("run 300")
+    app.shot("keys-find")
+    found, at = app.do("found 0", 1).split()
+    check("which finds them", int(found) > 1 and at == "0", found)
     app.press(0, RIGHT)
-    app.until("right shows where the others are", shows(0, WHO, "Wii 2", "On Moon", "One click away"))
+    app.do("run 500")
+    check("and right goes to the next", app.do("found 0", 1).split()[1] == "1" and float(app.say()[1][0]["at"]) > 0, app.say()[1][0])
+    app.do("enter 0")
+    app.do("run 60")
+    check("until it is closed", app.do("found 0", 1).split()[0] and app.say()[1][0]["shows"] == "")
+    app.press(0, RIGHT)
+    app.until("right shows where the others are", shows(0, WHO, "Wii 2", "On Moon", "+One click away!"))
     app.do("run 200")
     app.shot("who")
+    app.do("run 700")
     at = app.say()[1][0]["at"]
     app.do("hold 0 %d" % DOWN)
     app.do("run 300")
     app.do("hold 0 0")
-    check("up and down move the menu and not the page", app.say()[1][0]["at"] == at)
+    check("up and down move the menu and not the page", abs(float(app.say()[1][0]["at"]) - float(at)) < 8, (at, app.say()[1][0]["at"]))
     app.press(0, RIGHT)
     check("the same way closes it", app.say()[1][0]["menu"] == "0")
     app.press(0, RIGHT)
     app.press(0, LEFT)
     check("and so does the other", app.say()[1][0]["menu"] == "0")
     app.press(0, PLUS)
-    app.until("plus shows the race and its rules", shows(0, THIS_RACE, "Get to Earth", "Fastest time wins", "0 of 4 say yes"))
+    app.until("plus shows the race and its rules", shows(0, THIS_RACE, "Get to Earth", "Fastest time wins", 'n="0 of 4"'))
     app.shot("this")
     app.click(0, "*do:what=vote&value=yes")
-    app.until("a vote to read the target counts", shows(0, THIS_RACE, "1 of 4 say yes"))
+    app.until("a vote to read the target counts", shows(0, THIS_RACE, 'n="1 of 4"'))
     app.until("and the others hear of it", lambda top, p: "wants to read the target" in p[1]["news"])
     app.press(0, PLUS)
     app.press(0, MINUS)
@@ -287,7 +323,7 @@ def races():
     app.until("the page comes", lambda top, p: p[0]["score"] == "2 clicks" and p[0]["loading"] == "0")
     app.click(0, "Earth")
     app.until("the target ends it, and the results name everybody",
-              lambda top, p: p[0]["stage"] == "done" and "1. Marek" in p[0]["page"] and "Wii 2 gave up" in p[0]["page"] and "You made it!" in p[0]["page"])
+              lambda top, p: p[0]["stage"] == "done" and "1. Marek" in p[0]["page"] and 't="Wii 2" s="Gave up"' in p[0]["page"] and "You made it!" in p[0]["page"])
     won = results("Marek")
     check("the server has the route under their own name",
           (won["path"], won["clicks"], won["finished"], won["guest"]) == (["Moon", "Sun", "Earth"], 3, True, False), won)
@@ -295,23 +331,23 @@ def races():
     app.press(2, ONE)
     app.press(2, ONE)
     phone("/api/give_up", {})
-    app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 2)(top, p) and "Start a random race" in p[0]["page"])
-    app.click(0, "*back")
-    app.do("run 60")
-    app.click(1, "*random")
+    app.until("the last one out leaves a button for the next race", lambda top, p: on("done", 2)(top, p) and "Random race" in p[0]["page"])
+    app.click(1, "*do:what=back")
+    app.until("going back is off", lambda top, p: 't="Going back" s="In a random race" rel' in p[1]["page"])
+    app.click(1, "*do:what=random")
     app.until("which starts one for all three, with no going back", on("race", 0, 1, 2))
     check("on the server too", state.active_race()["allow_back"] is False and state.active_race()["initiator"] == "Wii 2")
 
     # ---- rules, trouble ----
 
-    start_race(checkpoints=["Sun"], time_limit=6, allow_back=False)
+    start_race(checkpoints=["Sun"], time_limit=6, allow_back=False, allow_find=False)
     app.until("a race over a race takes everybody along", lambda top, p: on("race", 0, 1, 2)(top, p) and p[0]["goal"] == "Get to Sun \u2192 Earth")
     app.click(0, "Earth")
     app.until("the target without the stop says what is missing", lambda top, p: p[0]["stage"] == "race" and "Still to visit: Sun" in p[0]["news"])
     app.press(0, B)
     check("no going back where the race forbids it", "no going back" in app.say()[1][0]["news"])
     app.press(0, LEFT)
-    check("nor a contents list where it has none", "no contents list" in app.say()[1][0]["news"])
+    check("nor a contents list where it has none", "No contents and no finding" in app.say()[1][0]["news"])
     app.until("the time limit ends it", on("done", 0, 1, 2), 12)
 
     start_race(lost=True, kind="lost", start="", starts=["Moon", "Gold", "Mars", "Sun"])
@@ -348,7 +384,7 @@ def hunts():
     app.click(0, "Sun")
     app.until("a find counts", lambda top, p: p[0]["goal"] == "1 of 2 found" and "1 of 2: Sun" in p[0]["news"])
     app.press(0, PLUS)
-    app.until("and is off the list", shows(0, THIS_RACE, 'Still to find</h3><p class="li">Gold', "Found</h3><p>Sun"))
+    app.until("and is off the list", shows(0, THIS_RACE, 'pills="Gold"', 'pills="+Sun"'))
     app.shot("scavenger")
     app.press(0, PLUS)
     state.active_race()["time_limit"] = 1
@@ -384,7 +420,7 @@ def hunts():
     check("a catch pays", app.say()[1][other]["score"] == "10 points", app.say()[1][other])
     state.active_race()["turn_limit"] = 1
     app.until("and the end of a turn ends the game", on("done", 0, 1, 2))
-    check("with points in the results", "points" in app.say()[1][0]["page"], app.say()[1][0])
+    check("with points in the results", "caught" in app.say()[1][0]["page"], app.say()[1][0])
 
     app.p.stdin.close()
     check("nothing went wrong in memory", app.p.wait(10) == 0)
@@ -433,7 +469,11 @@ def cards():
         throw(0, card, 1)
         app.until("%s lands" % card, lambda top, p: int(p[1]["fx"], 16) & FX[card] and p[0]["menu"] == "0")
         app.do("aim 1 600 160")
-        app.do("run 500")
+        for _ in range(6):          # on from the first time it is heard of, without a gap
+            app.do("run 150")
+            on_now = int(app.say()[1][1]["fx"], 16) & FX[card]
+            if not on_now:
+                check("%s stays on" % card, False, app.say())
         app.shot("fx-" + card)
         if card == "all":
             app.press(1, A)
@@ -459,21 +499,21 @@ def cards():
     app.press(0, A)
     app.until("a tomato lands where it was aimed", lambda top, p: int(p[1]["fx"], 16) & 4096 and "1splat" in top[-1])
     hit = state.foul.players[me(1).id]["hits"][-1]
-    check("there", abs(hit["x"] - 160 / 387) < .05, hit)
+    check("there", abs(hit["x"] - 157 / 378) < .03, hit)
     app.do("run 300")
     app.shot("tomato")
 
     deal(1)
     deal(0, "cookie")
     throw(0, "cookie", 1)
-    app.until("a cookie banner covers the page", shows(1, COVER, "We value your privacy", "Biscuits: ON"))
+    app.until("a cookie banner covers the page", shows(1, COVER, "We value your privacy", "Biscuits"))
     app.do("run 200")
     app.shot("cookie")
     app.press(1, B)
     check("and can't just be closed", app.say()[1][1]["menu"] == str(COVER))
     for i in range(6):
         app.click(1, "*do:what=cookie&i=%d" % i)
-        app.until("switch %d" % i, lambda top, p: p[1]["shows"].count(": off") == i + 1)
+        app.until("switch %d" % i, lambda top, p: p[1]["shows"].count('on="1"') == 5 - i)
     app.click(1, "*do:what=cookies")
     app.until("all off costs nothing, and gives the page back", lambda top, p: p[1]["menu"] == "0" and "no charge" in p[1]["news"])
     deal(1)
@@ -483,9 +523,9 @@ def cards():
     app.shot("captcha")
     for left in (1, 0):
         c = me(1).wii["cover"]
-        for t in sorted(c["right"]):
+        for n, t in enumerate(sorted(c["right"])):
             app.click(1, "*do:what=tile&t=" + w.urllib.parse.quote_plus(t))
-            app.until("picked", lambda top, p: "[x] " + t in p[1]["shows"])
+            app.until("picked", lambda top, p: p[1]["shows"].count('on="1"') == n + 1)
         app.click(1, "*do:what=check")
         app.until("the right ones go on" if left else "twice, and it is gone",
                   (lambda top, p: "One more" in p[1]["shows"]) if left else (lambda top, p: p[1]["menu"] == "0"))
@@ -499,7 +539,7 @@ def cards():
 
     deal(1, "mirror")
     app.press(1, TWO)
-    app.until("a trap", shows(1, CARDS, "Mirror", "To buy"))
+    app.until("a trap", shows(1, CARDS, "Mirror", "The shop"))
     app.click(1, "*do:what=card&id=" + state.foul.players[me(1).id]["hand"][0]["id"])
     app.until("says what it does", shows(1, CARDS, "bounces back"))
     app.click(1, "*do:what=play")
@@ -521,7 +561,7 @@ def cards():
     app.do("run 800")
     check("with no way back", app.say()[1][1]["back"] == "" and me(1).run["jumps"] == [len(me(1).run["path"]) - 1], me(1).run)
     app.press(1, RIGHT)
-    app.until("the others' coins are there to see when the race says so", shows(1, WHO, "coins", "On Sun"))
+    app.until("the others' coins are there to see when the race says so", shows(1, WHO, "$", "On Sun"))
     app.press(1, RIGHT)
     for i in range(3):
         app.press(i, ONE)
@@ -569,7 +609,7 @@ def coins():
     app.until("and round again", lambda top, p: seeds["quiz"] in p[0]["page"] and p[0]["loading"] == "0")
     app.click(0, seeds["hidden"])
     app.until("a coin under a word", lambda top, p: '<a rel="*coin">' in p[0]["page"])
-    app.click(0, "*coin")
+    check("which can be pointed at", app.click(0, "*coin"), app.say())
     app.until("pays", lambda top, p: "A hidden coin: 2 coins" in p[0]["news"])
     app.press(0, B)
     app.until("back", lambda top, p: "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
@@ -582,11 +622,7 @@ def coins():
     app.until("back again", lambda top, p: "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
     app.click(0, seeds["golden"])
     app.until("a page with gold on it", lambda top, p: "About " + seeds["golden"] in p[0]["page"])
-    app.do("run 300")          # it is looked for while the first visit goes on
-    app.press(0, B)
-    app.until("back once more", lambda top, p: "About Moon" in p[0]["page"] and p[0]["loading"] == "0")
-    app.click(0, seeds["golden"])
-    app.until("has a golden link", lambda top, p: ' gold>' in p[0]["page"])
+    app.until("which shows up by itself, on the first visit", lambda top, p: app.do("gold 0", 1) != "0")
     app.shot("gold")
     app.click(0, state.wii_gold[(rid, seeds["golden"].lower())])
     app.until("that pays three", lambda top, p: "The golden link: 3 coins" in p[0]["news"])

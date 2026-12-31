@@ -1,0 +1,6 @@
+/* Made by make_data.py. */
+#pragma once
+enum { F_UI, F_BOLD, F_BIG, F_BODY, F_BODY_B, F_BODY_I, F_SERIF, F_ODD };
+enum { S_ROUND, S_SHADOW, S_GLOW, S_POINTER, S_POINTER_EDGE, S_SPINNER, I_HOME, I_SEARCH, I_SETTINGS, I_PEOPLE, I_FLAG, I_TIMER, I_BACK, I_CLOSE, I_LIST, I_SOUND, I_SILENT, I_PICTURE, I_PALETTE, I_SIZE, I_HELP, I_SERVER, I_TV, I_LEAVE, I_RANDOM, I_YES, I_READY, I_PERSON, I_EYE, I_HIDDEN, I_KEYS, I_DELETE, I_UP, I_DOWN, I_STAR, I_LINK, I_WIFI, I_ERROR, I_INFO, I_PLACE, I_COIN, I_RUN, I_WAIT, I_EDIT, I_PLAY, I_VOTE };
+/* The little pictures, by the names the server uses. */
+static const char *const ART[] = {"colours", "invert", "font", "hide", "cookie", "captcha", "blur", "redact", "flip", "all", "torch", "tomato", "ransom", "bluff", "close", "robin", "mirror", "pickpocket", "decoy", "cloak", "antidote", "pull", "stop", "target", "rabbit", "flag", "cup", "first", "second", "third", "globe", "white", "book", "map", "quiz", "party", "sailing boat", "speedboat", "ship", "canoe", "ferry", "duck", "owl", "eagle", "penguin", "parrot", "apple", "banana", "grapes", "strawberry", "pear", "guitar", "trumpet", "violin", "drum", "saxophone", "football", "basketball", "tennis ball", "volleyball", "American football", "top hat", "sun hat", "cap", "graduation cap", "helmet"};

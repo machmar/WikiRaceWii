@@ -22,7 +22,7 @@ name if you gave it one with `WIKIRACE_ROOM`.
 | A | follow a link |
 | B | back a page, if the race allows it; closes a menu |
 | Up, Down | scroll the page, or the menu that is open |
-| Left | contents, if the race allows them |
+| Left | contents, and finding words on the page, as far as the race allows them |
 | Right | the other players: where they are and what is on them |
 | + | this race: what to find, the rules, the vote to read the target |
 | - | settings: size of the text, colours, sounds, pictures |
@@ -31,9 +31,10 @@ name if you gave it one with `WIKIRACE_ROOM`.
 | HOME | to the menu |
 
 Every game there is can be played from the Wii, and is set up on a phone or a
-computer; the Wii itself can only start a random race. "Play as somebody else"
-gives a remote the name of anybody who has raced here before, so that their
-scores count, and it is remembered. Without one, a player is a guest. Sounds come
+computer; the Wii itself can only start a random race. A
+remote can be given the name of anybody who has raced here before, or a new one
+typed with the pointer, so that their scores count, and it is remembered. Without
+one, a player is a guest. Sounds come
 out of the Wii Remotes, each its own player's.
 
 ---

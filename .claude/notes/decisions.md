@@ -42,20 +42,29 @@ own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
   on the server and, only if it does something to the screen, a bit in the app.
 - **A remote is a guest until it is given a name,** out of those who have a score
   here. "Wii 1" is whoever holds it tonight, so counting it would invent a player.
-  A new name still has to be typed on a phone.
 - **Left and Right are the side menus, not a jump of a screenful,** as on a phone,
   and either closes what is open. + is about the race, - about this player.
 - **A remote only makes its own player's sounds.** Made by `make_data.py`, not
   recorded, so there is nobody to ask. A speaker that small has no bass.
 - **Strange font keeps the lines where they were.** Each word is squeezed into the
   room it had, because laying a long page out again takes longer than a frame.
-- **A Captcha is in words,** because the letters it carries have no emoji.
+- **Things to press are tiles, not links in a line.** The first menus were text, and
+  looked it. The server writes `<tile>` with a kind (card, row, player, toggle,
+  button, pick), a tone and a picture, and `ui.c` draws every kind once, so all of
+  the menus look like one game. `wii_tile` is the only place one is made.
+- **The article is in Liberation, the menus in Source Sans,** because the reading is
+  meant to look like Wikipedia and the rest like WikiRace. In Wikipedia's colours
+  only the article turns white; the light theme turns everything.
+- **One sound at a time.** Started over another, the library sets its timer twice, and
+  the remote went quiet for the rest of the evening. They queue instead.
+- **A golden link is told, not only drawn.** Finding it takes longer than the page, so
+  whoever got there first never saw it. `wii_state` says so when it is known.
 - **Televisions hide different amounts of the picture,** and one guess at it put
   the panes off the screen. So Screen size is a setting, asked for on the first
   start, and the menus keep to the middle where every television shows them.
 - **The number of players is chosen, not noticed.** At first any remote that
   pressed A got a pane, and the screen changed shape as people joined.
-- **Left out:** find on page, formulas, animated pictures, replays, and starting
+- **Left out:** formulas, animated pictures, replays, and starting
   anything but a random race.
 
 ## Rules travel with the race
