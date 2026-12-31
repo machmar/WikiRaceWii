@@ -4112,9 +4112,17 @@ def make_handler(state, net, hub):
                 "n": "Stolen, for everyone" if h.get("table") else "Stolen" if h.get("stolen") else h["group"].capitalize()},
                 what="card", id=h["id"]) for h in hand["hand"])
             out += "" if hand["hand"] else t("row", "You have played them all", look={"icon": "ready"})
-            return out + "<h2>The shop</h2>" + "".join(t("card", FOUL_NAMES[x["card"]], WII_CARDS[x["card"]], off=x.get("no") or x["price"] > hand["coins"],
-                look={"art": x["card"], "tone": FOUL_GROUP[x["card"]], "n": coins(x["price"]) + (". " + x["no"] if x.get("no") else "")},
-                what="card", buy=x["card"]) for x in hand["shop"])
+            sold = lambda group: "".join(t("card", FOUL_NAMES[x["card"]], WII_CARDS[x["card"]], off=x.get("no") or x["price"] > hand["coins"],
+                look={"art": x["card"], "tone": group, "n": "Locked" if x.get("no") else coins(x["price"])},
+                what="card", buy=x["card"]) for x in hand["shop"] if FOUL_GROUP[x["card"]] == group)
+            out += "<h2>The shop</h2>" + sold("powerful")
+            safe = sold("defence")
+            # A card has no room to say why it can't be bought.
+            has = next((h["card"] for h in hand["hand"] if FOUL_GROUP[h["card"]] == "defence"), None)
+            if safe:
+                out += "<h3>To defend yourself</h3>" + (t("row", "One defence card at a time", "Play or sell your %s, and you can buy another" % FOUL_NAMES[has],
+                                                          look={"icon": "info", "tone": "defence"}) if has else "")
+            return out + safe
 
         def wii_do_card(self, q, me, race):
             """One card: what it does, and whom it can be played on."""

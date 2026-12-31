@@ -564,6 +564,7 @@ def cards():
     deal(1, "mirror")
     app.press(1, TWO)
     app.until("a trap", shows(1, CARDS, "Mirror", "The shop"))
+    app.until("the shop says why it won't sell another", shows(1, CARDS, "One defence card at a time", "Play or sell your Mirror", "Locked"))
     app.click(1, "*do:what=card&id=" + state.foul.players[me(1).id]["hand"][0]["id"])
     app.until("says what it does", shows(1, CARDS, "bounces back"))
     app.click(1, "*do:what=play")
@@ -575,7 +576,18 @@ def cards():
     f["coins"] = 40
     app.click(0, "Sun")
     app.until("off to another page", lambda top, p: "About Sun" in p[0]["page"] and p[0]["loading"] == "0")
-    f["coins"] = 40
+    f["coins"], f["had"] = 6, ["mirror"]
+    app.press(0, TWO)
+    app.until("with no defence card, another can be had", lambda top, p: "4 coins" in p[0]["shows"] and "Locked" not in p[0]["shows"] and "Pull to me" in p[0]["shows"])
+    app.click(0, "*do:what=card&buy=cloak")
+    app.until("for four", shows(0, CARDS, "Buy it for 4 coins"))
+    app.click(0, "*do:what=play&buy=cloak")
+    app.until("and it's in the hand", lambda top, p: [h["card"] for h in f["hand"]] == ["cloak"] and f["coins"] == 2)
+    if not app.say()[1][0]["menu"] == str(CARDS):
+        app.press(0, TWO)
+    app.until("and the rest are locked", shows(0, CARDS, "Play or sell your Cloak"))
+    app.press(0, TWO)
+    f["hand"], f["coins"] = [], 40
     app.press(0, TWO)
     app.until("the shop has the big ones", shows(0, CARDS, "Pull to me", "New target"))
     app.click(0, "*do:what=card&buy=pull")
