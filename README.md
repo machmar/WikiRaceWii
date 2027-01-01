@@ -17,6 +17,15 @@ menu afterwards. The address is kept in
 the server has one. The top of the screen says which server you are on, and its
 name if you gave it one with `WIKIRACE_ROOM`.
 
+**A channel, if you like:** `wikirace-channel.wad` ([how to build
+it](.claude/notes/workflows.md#the-channel)) puts WikiRace in the Wii Menu, so that it
+starts without the Homebrew Channel. It opens the app on the SD card, which has to stay in,
+and a new version is still only a copy to the card. Installing it writes to the Wii's own
+memory, and a channel that goes wrong can keep a Wii from starting. So only do it on a Wii
+with Priiloader, or with BootMii that comes up by itself when the Wii is switched on, and
+make a backup in BootMii first. Then put the file in `wad` on the card and install it with a
+WAD manager. It has been tried in Dolphin with the European Wii Menu 4.3.
+
 | Button | |
 |---|---|
 | A | follow a link |

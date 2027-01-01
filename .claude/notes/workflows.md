@@ -273,6 +273,11 @@ picture lands in `Dump/Frames`; one that doesn't change is saved only once. On 1
 2027 the game opened that way and reached the server, and the messages for a missing
 game and a missing card came up.
 
+For the whole thing, run Dolphin's system update, copy its `Wii` folder into `<folder>`,
+and start the menu with `-n 0000000100000002` in place of `-e`. Look at it on a 4:3 screen
+and on a widescreen one: the menu stretches whatever isn't flagged for it (`1 | 4` on the
+root pane), and its buttons cover the banner below -115.
+
 ## Editing `ui.html`
 
 It's one file of several thousand lines, so line numbers are useless between

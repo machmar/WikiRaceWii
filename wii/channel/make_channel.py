@@ -85,8 +85,9 @@ def brlyt(size, pictures):
         # One texture, where it lies, how that is worked out, and every pixel drawn.
         materials += struct.pack(">I", 1 | 1 << 4 | 1 << 8 | 1 << 23) + struct.pack(">HBB", i, 0, 0) + struct.pack(">5f", 0, 0, 0, 1, 1) + bytes((1, 4, 30, 0, 0x77, 0, 0, 0))
     parts.append(section("mat1", struct.pack(">HH", len(pictures), 0) + at + materials))
-    pane = lambda name, x, y, w, h: struct.pack(">BBBB", 1, 4, 255, 0) + fixed(name, 24) + struct.pack(">10f", x, y, 0, 0, 0, 0, 1, 1, w, h)
-    parts += [section("pan1", pane("RootPane", 0, 0, *size)), section("pas1", b"")]
+    pane = lambda name, x, y, w, h, flags=1: struct.pack(">BBBB", flags, 4, 255, 0) + fixed(name, 24) + struct.pack(">10f", x, y, 0, 0, 0, 0, 1, 1, w, h)
+    # 4 is for a widescreen television: what lies on this isn't stretched there.
+    parts += [section("pan1", pane("RootPane", 0, 0, *size, 1 | 4)), section("pas1", b"")]
     for i, (name, _, box) in enumerate(pictures):
         parts.append(section("pic1", pane(name, *box) + b"\xff" * 16 + struct.pack(">HBB", i, 1, 0) + struct.pack(">8f", 0, 0, 1, 0, 0, 1, 1, 1)))
     parts += [section("pae1", b""), section("grp1", fixed("RootGroup", 16) + struct.pack(">HH", 0, 0))]
@@ -248,17 +249,18 @@ def pictures():
         "timg": {"icon_back.tpl": tpl(backdrop(172, 96, 4, 16), "RGB565"), "icon_glow.tpl": shine,
                  "icon_globe.tpl": tpl(globe.resize((64, 64), Image.LANCZOS), "RGB5A3"),
                  "icon_title.tpl": tpl(words(NAME, BOLD, 50, 224, 56), "IA8")}}})
-    large = [("back", "banner_back", (0, 0, 810, 456)), ("glow", "banner_glow", (0, 62, 420, 420)),
-             ("globe", "banner_globe", (0, 62, 170, 170)), ("title", "banner_title", (0, -74, 400, 100)),
-             ("line", "banner_line", (0, -138, 400, 40))]
+    # The two buttons of the Wii Menu cover everything below -115.
+    large = [("back", "banner_back", (0, 0, 810, 456)), ("glow", "banner_glow", (0, 110, 420, 420)),
+             ("globe", "banner_globe", (0, 110, 140, 140)), ("title", "banner_title", (0, -16, 400, 100)),
+             ("line", "banner_line", (0, -80, 400, 40))]
     come = lambda first, last: [(0, 0, 0), (first, 0, 0), (last, 255, 0)]
     start = brlan(70, 0, {
-        "glow": {SEEN: come(5, 60)}, "globe": {SEEN: come(5, 35), UP: [(0, 20, 0), (5, 20, 0), (50, 56, 0), (70, 56, 0)], TURN: [(0, -60, 0), (5, -60, 0), (60, -8, 0), (70, -8, 0)],
+        "glow": {SEEN: come(5, 60)}, "globe": {SEEN: come(5, 35), UP: [(0, 68, 0), (5, 68, 0), (50, 104, 0), (70, 104, 0)], TURN: [(0, -60, 0), (5, -60, 0), (60, -8, 0), (70, -8, 0)],
                                                WIDER: [(0, .6, 0), (5, .6, 0), (50, 1, 0)], TALLER: [(0, .6, 0), (5, .6, 0), (50, 1, 0)]},
-        "title": {SEEN: come(20, 50), UP: [(0, -94, 0), (20, -94, 0), (55, -74, 0)]}, "line": {SEEN: come(38, 68)}})
+        "title": {SEEN: come(20, 50), UP: [(0, -36, 0), (20, -36, 0), (55, -16, 0)]}, "line": {SEEN: come(38, 68)}})
     still = lambda *names: {n: {SEEN: [(0, 255, 0), (8 * SECOND, 255, 0)]} for n in names}
     loop = still("title", "line", "glow")
-    loop["globe"] = {SEEN: [(0, 255, 0), (8 * SECOND, 255, 0)], UP: swing(8 * SECOND, 2, 56, 68), TURN: swing(8 * SECOND, 1, -8, 8)}
+    loop["globe"] = {SEEN: [(0, 255, 0), (8 * SECOND, 255, 0)], UP: swing(8 * SECOND, 2, 104, 116), TURN: swing(8 * SECOND, 1, -8, 8)}
     banner = u8({"arc": {
         "anim": {"banner_Loop.brlan": brlan(8 * SECOND, 1, loop), "banner_Start.brlan": start},
         "blyt": {"banner.brlyt": brlyt((810, 456), large)},

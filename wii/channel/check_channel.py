@@ -102,7 +102,7 @@ def layout(data, timg):
     for kind, p in parts[3:]:
         if kind not in ("pan1", "pic1"):
             continue
-        assert p[8:12] == bytes((1, 4, 255, 0)) and len(p) == (76 if kind == "pan1" else 128)
+        assert p[8:12] == bytes((5 if kind == "pan1" else 1, 4, 255, 0)) and len(p) == (76 if kind == "pan1" else 128)
         box = be("10f", p, 36)
         if kind == "pan1":
             assert text(p[12:28]) == "RootPane" and box[8:] == (w, h)
