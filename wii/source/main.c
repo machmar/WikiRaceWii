@@ -293,24 +293,48 @@ static void *connect_wii(void *unused) {
 	return unused;
 }
 
-/* The card may be missing, when the app came over the network. Then the address
-   is only remembered until it is switched off. */
+/* The channel has a place of its own in the Wii's memory, so that it remembers things
+   without a card. Started from the Homebrew Channel, the app has none. */
+static s32 ours(const char *name, u8 how) {
+	static char path[64] ATTRIBUTE_ALIGN(32);
+	u64 title = 0;
+	if (ES_GetTitleID(&title) < 0 || title != 0x000100014F574B52ULL || ISFS_Initialize() < 0) return -1;
+	snprintf(path, sizeof path, "/title/00010001/4f574b52/data/%s", name);
+	if (how == ISFS_OPEN_WRITE) ISFS_CreateFile(path, 0, 3, 3, 0);      /* it may be there already */
+	return ISFS_Open(path, how);
+}
+static char block[512] ATTRIBUTE_ALIGN(32);
+
 void save(const char *name, const char *line) {
 	char path[80];
 	snprintf(path, sizeof path, FOLDER "%s", name);
 	FILE *f = fopen(path, "w");
-	if (!f) return;
-	fprintf(f, "%s\n", line);
-	fclose(f);
+	if (f) {
+		fprintf(f, "%s\n", line);
+		fclose(f);
+	}
+	s32 there = ours(name, ISFS_OPEN_WRITE);
+	if (there < 0) return;
+	memset(block, 0, sizeof block);
+	snprintf(block, sizeof block, "%s\n", line);
+	ISFS_Write(there, block, sizeof block);
+	ISFS_Close(there);
 }
 
 static void saved(const char *name, char *line, int room) {
 	char path[80];
 	snprintf(path, sizeof path, FOLDER "%s", name);
 	FILE *f = fopen(path, "r");
-	if (!f) return;
-	if (!fgets(line, room, f)) *line = 0;
-	fclose(f);
+	if (f) {
+		if (!fgets(line, room, f)) *line = 0;
+		fclose(f);
+		return;
+	}
+	s32 there = ours(name, ISFS_OPEN_READ);
+	if (there < 0) return;
+	memset(block, 0, sizeof block);
+	if (ISFS_Read(there, block, sizeof block - 1) > 0) snprintf(line, room, "%s", block);
+	ISFS_Close(there);
 }
 
 /* ---- the speaker in a remote ---- */
@@ -464,12 +488,11 @@ int main(void) {
 	WPAD_Init();
 	WPAD_SetDataFormat(WPAD_CHAN_ALL, WPAD_FMT_BTNS_ACC_IR);
 	WPAD_SetVRes(WPAD_CHAN_ALL, width, height);
-	if (fatInitDefault()) {
-		saved("server.txt", server, sizeof server);
-		saved("screen.txt", edges, sizeof edges);
-		saved("options.txt", options, sizeof options);
-		saved("players.txt", names, sizeof names);
-	}
+	fatInitDefault();
+	saved("server.txt", server, sizeof server);
+	saved("screen.txt", edges, sizeof edges);
+	saved("options.txt", options, sizeof options);
+	saved("players.txt", names, sizeof names);
 	/* Something that stays the same, so that a Wii switched off in the middle of
 	   a race comes back to the same players. */
 	net_get_mac_address(mac);

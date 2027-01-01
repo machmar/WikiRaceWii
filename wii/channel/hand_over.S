@@ -28,3 +28,11 @@ hand_over:
 	mtctr	%r4
 	bctr
 hand_over_end:
+
+/* The app itself, packed by build.sh. */
+	.section .rodata
+	.globl app_gz, app_gz_end
+	.balign 4
+app_gz:
+	.incbin "build/app.gz"
+app_gz_end:

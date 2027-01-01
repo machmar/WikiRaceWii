@@ -9,6 +9,7 @@ import hashlib
 import math
 import os
 import struct
+import zlib
 import sys
 
 from PIL import Image
@@ -215,6 +216,10 @@ def main():
     entry, used = be("I", dol, 224)[0], sorted((t, t + n, a) for a, t, n in zip(starts, to, size) if n)
     assert used[0][0] == 0x80003400 and all(x[1] <= y[0] for x, y in zip(used, used[1:])) and all(a + e - t <= len(dol) for t, e, a in used)
     assert any(t <= entry < e for t, e, _ in used[1:]) and used[-1][1] < 0x81200000
+    with open(os.path.join(BUILD, "..", "..", "boot.dol"), "rb") as f:
+        app = f.read()
+    at = dol.index(b"\x1f\x8b\x08\0\0\0\0\0\x02\x03")
+    assert zlib.decompressobj(31).decompress(dol[at:]) == app, "another app than boot.dol is packed in"
     print("program", len(dol) // 1024, "KB, starts at 0x80003400, then %#x" % entry)
     for part in ("icon", "banner"):
         row = [im for a, f, im in found if a.startswith(part)]

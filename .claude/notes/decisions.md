@@ -55,12 +55,16 @@ own, WikiRaceWii, with `upstream` for taking in what WikiRace does next.
 - **The article is in Liberation, the menus in Source Sans,** because the reading is
   meant to look like Wikipedia and the rest like WikiRace. In Wikipedia's colours
   only the article turns white; the light theme turns everything.
-- **The channel only opens the card.** `wii/channel` is a launcher for the Wii Menu
-  that starts `sd:/apps/wikirace/boot.dol`, not the app itself: a new version is still
-  a copy to the card, and the Wii's own memory is written once. The Wii Menu reads
-  every channel's banner when it starts and a bad one can keep it from starting, so the
-  banner does nothing the Homebrew Channel's own doesn't, and a changed one is tried in
-  Dolphin with the real Wii Menu first. No Nintendo keys or certificates in the repo.
+- **The channel has the whole game in it, and the card can be newer.** At first
+  `wii/channel` only opened `sd:/apps/wikirace/boot.dol`. That left people with two things
+  to install, so the app is packed into it now (16 blocks). One on the card with the same or
+  a higher version in its `meta.xml` goes first, so an update can still be a copy to the
+  card and the Wii's own memory needn't be written again. So the version has to go up with
+  every release. Settings are kept in the channel's own data as well as on the card, which
+  is read first. The Wii Menu reads every channel's banner when it starts and a bad one can
+  keep it from starting, so the banner does nothing the Homebrew Channel's own doesn't, and
+  a changed one is tried in Dolphin with the real Wii Menu first. No Nintendo keys or
+  certificates in the repo.
 - **Race setup is one player's, in their own box.** Not a screen for the whole TV: the
   others can get ready, look around or make one too, and see who is making what. The
   draft is on the server (`Player.wii_draft`), so the app only shows pages. It picks

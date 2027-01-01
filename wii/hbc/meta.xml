@@ -2,7 +2,7 @@
 <app version="1">
   <name>WikiRace</name>
   <coder>machmar</coder>
-  <version>0.6</version>
+  <version>0.7</version>
   <short_description>Race through Wikipedia</short_description>
   <long_description>Up to four players in split screen, in the same race as everybody on phones and computers: Classic, Advanced, Lost, Scavenger, Rabbit and Foul play. It needs a WikiRaceWii server on your network; the first start asks for its address and fits the picture to your television. Controls are in the menu.</long_description>
 </app>

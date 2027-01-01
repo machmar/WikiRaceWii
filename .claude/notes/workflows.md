@@ -249,7 +249,8 @@ checkout, in Git Bash:
 ### The channel
 
 `wii/channel` makes `build/wikirace-channel.wad`, which puts WikiRace in the Wii Menu.
-It only has to be made again when the launcher or the banner changes:
+The game is packed into it, so it is made again for every release, after the version in
+`wii/hbc/meta.xml` has gone up (the first line builds the app as well):
 
     MSYS_NO_PATHCONV=1 wsl -d devkitpro -u root -- sh /mnt/d/<checkout>/wii/channel/build.sh
     python wii/channel/make_channel.py
@@ -270,8 +271,12 @@ In `<folder>/Config/Dolphin.ini`, `WiiSDCard` and `WiiSDCardEnableFolderSync` un
 turn `<folder>/Load/WiiSDSync` into the SD card, so the app zip is unpacked there. With
 `DumpFrames` under `[Movie]` and `DumpFramesAsImages` under `[Settings]` in `GFX.ini`, every
 picture lands in `Dump/Frames`; one that doesn't change is saved only once. On 1 January
-2027 the game opened that way and reached the server, and the messages for a missing
-game and a missing card came up.
+2027 the game opened that way and reached the server. Worth trying each time: a card with an
+older app, a newer one, half of one, and no card (`WiiSDCard = False`). In `Dolphin.log`,
+some 200 reads of 64 blocks before `ncd/manage` mean that the app came off the card.
+
+For a release, zip `apps/wikirace` without a `server.txt`: the one in `wii/build` may have
+your own server in it.
 
 For the whole thing, run Dolphin's system update, copy its `Wii` folder into `<folder>`,
 and start the menu with `-n 0000000100000002` in place of `-e`. Look at it on a 4:3 screen

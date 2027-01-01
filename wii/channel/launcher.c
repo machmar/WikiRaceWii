@@ -1,46 +1,72 @@
-/* What the channel holds: it opens the app that lies on the SD card, as the Homebrew
-   Channel does. The app itself isn't in the channel, so a new version is still only
-   copied to the card, and nothing in the Wii has to be written again. */
+/* What the channel starts with. The app is in here, packed, so that the channel is all
+   there is to install. One on the SD card goes first unless it is older: a new version
+   can still be copied there, and nothing in the Wii has to be written again. */
 #include <gccore.h>
 #include <fat.h>
 #include <ogc/irq.h>
 #include <sdcard/wiisd_io.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #define APP "sd:/apps/wikirace/boot.dol"
+#define ABOUT "sd:/apps/wikirace/meta.xml"
+#define ROOM (16 * 1024 * 1024)            /* for the app, unpacked */
 /* The app goes below this, and what moves it there stays above. */
 #define TOP 0x81200000u
 
 typedef struct { u32 at[18], to[18], size[18], bss, bss_size, entry; } Dol;
 typedef struct { u32 to, from, words; } Piece;
 
-extern const u8 hand_over[], hand_over_end[];
+extern const u8 hand_over[], hand_over_end[], app_gz[], app_gz_end[];
 
-/* Why it can't be opened, or NULL with the whole file in memory. */
-static const char *load(u8 **file, u32 *size) {
-	int there = 0;
+static int find_card(void) {
 	/* A card needs a moment after the Wii is switched on. */
-	for (int i = 0; i < 20 && !(there = fatMountSimple("sd", &__io_wiisd)); i++) usleep(150000);
-	if (!there) return "There is no SD card in the Wii.";
-	FILE *f = fopen(APP, "rb");
-	if (!f) return "WikiRace isn't on the SD card. It belongs in apps/wikirace/boot.dol.";
-	fseek(f, 0, SEEK_END);
-	long n = ftell(f);
-	fseek(f, 0, SEEK_SET);
-	*file = (u8 *)(((u32)SYS_GetArena2Lo() + 31) & ~31u);
-	*size = n > 0 ? n : 0;
-	int fits = n > 0x100 && *file + n < (u8 *)SYS_GetArena2Hi(), whole = fits && fread(*file, 1, n, f) == (size_t)n;
+	for (int i = 0; i < 20; i++) {
+		if (fatMountSimple("sd", &__io_wiisd)) return 1;
+		usleep(150000);
+	}
+	return 0;
+}
+
+/* "0.7" in meta.xml, as 7. Without one somebody put the app there by hand: that goes first. */
+static int on_card(void) {
+	static char text[2048];
+	FILE *f = fopen(ABOUT, "rb");
+	if (!f) return 1 << 30;
+	text[fread(text, 1, sizeof text - 1, f)] = 0;
 	fclose(f);
-	SYS_SetArena2Lo(*file + *size);
-	return whole ? NULL : "WikiRace couldn't be read from the SD card. Copy it there again.";
+	char *at = strstr(text, "<version>"), *dot = NULL;
+	if (!at) return 1 << 30;
+	int big = strtol(at + 9, &dot, 10);
+	return big * 1000 + (*dot == '.' ? atoi(dot + 1) : 0);
+}
+
+/* Both of these give the size, or 0. */
+static u32 from_card(u8 *to) {
+	FILE *f = fopen(APP, "rb");
+	if (!f) return 0;
+	u32 n = fread(to, 1, ROOM, f);
+	int whole = feof(f) && !ferror(f);
+	fclose(f);
+	return whole ? n : 0;
+}
+
+static u32 from_here(u8 *to) {
+	z_stream z = {.next_in = (u8 *)app_gz, .avail_in = app_gz_end - app_gz, .next_out = to, .avail_out = ROOM};
+	if (inflateInit2(&z, 16 + MAX_WBITS) != Z_OK) return 0;
+	int end = inflate(&z, Z_FINISH);
+	inflateEnd(&z);
+	return end == Z_STREAM_END ? z.total_out : 0;
 }
 
 /* Half a copy must not be jumped into: everything has to be in the file, and to go
    where nothing else is. */
 static int pieces(const u8 *file, u32 size, Piece *out) {
 	const Dol *d = (const Dol *)file;
+	if (size < sizeof *d) return 0;
 	int n = 0, starts = 0;
 	for (int i = 0; i < 18; i++) {
 		u32 bytes = d->size[i];
@@ -70,18 +96,23 @@ static void sorry(const char *why) {
 }
 
 int main(void) {
-	u8 *file = NULL;
-	u32 size = 0;
+	u8 *file = (u8 *)(((u32)SYS_GetArena2Lo() + 31) & ~31u);
+	SYS_SetArena2Lo(file + ROOM);
 	/* Out of the way of the app, with the table right behind it. */
 	u8 *mover = (u8 *)TOP;
 	Piece *table = (Piece *)(mover + 0x400);
 	SYS_SetArena1Hi(mover);
-	const char *why = load(&file, &size);
-	if (!why && !pieces(file, size, table)) why = "WikiRace on the SD card is damaged. Copy it there again.";
-	if (why) { sorry(why); return 0; }
+	int card = find_card();
+	u32 size = card && on_card() >= VERSION ? from_card(file) : 0;
+	if (!pieces(file, size, table)) {
+		size = from_here(file);
+		if (!pieces(file, size, table)) { sorry("The channel is damaged. Install it again."); return 0; }
+	}
 	u32 entry = ((const Dol *)file)->entry;
-	fatUnmount("sd:");
-	__io_wiisd.shutdown();
+	if (card) {
+		fatUnmount("sd:");
+		__io_wiisd.shutdown();
+	}
 
 	memcpy(mover, hand_over, hand_over_end - hand_over);
 	DCFlushRange(mover, 0x1000);

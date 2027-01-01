@@ -27,7 +27,7 @@ BUILD = os.path.join(HERE, "build")
 BOLD, PLAIN = (r"C:\Windows\Fonts\SourceSansPro-%s.ttf" % w for w in ("Semibold", "Regular"))
 NAME = "WikiRace"
 TITLE = bytes.fromhex("00010001") + b"OWKR"
-VERSION = 1
+VERSION = 2
 IOS = 58                    # what the Homebrew Channel runs on, and so the app
 SECOND = 60                 # frames
 

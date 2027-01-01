@@ -8,23 +8,24 @@ computers.
 the same history, plus the part the Wii talks to. On a NAS, that is the image
 `ghcr.io/machmar/wikiracewii:latest`.
 
-**The Wii:** unpack `wikirace-wii.zip` from the
-[latest release](https://github.com/machmar/WikiRaceWii/releases/latest) onto the SD card,
-so that there is `apps/wikirace/boot.dol`, and start it from the Homebrew Channel
-([or build it](.claude/notes/workflows.md#building-the-wii-app)). The first start fits
-the picture to your television and asks for the server's address; both are in the
-menu afterwards. The address is kept in
-`apps/wikirace/server.txt` as `address:port`, with the join code after a space if
-the server has one. The top of the screen says which server you are on, and its
-name if you gave it one with `WIKIRACE_ROOM`.
+**The Wii:** there are two ways, both on the
+[release page](https://github.com/machmar/WikiRaceWii/releases).
 
-**A channel, if you like:** `wikirace-channel.wad`, in the same release, puts WikiRace in the Wii Menu, so that it
-starts without the Homebrew Channel. It opens the app on the SD card, which has to stay in,
-and a new version is still only a copy to the card. Installing it writes to the Wii's own
-memory, and a channel that goes wrong can keep a Wii from starting. So only do it on a Wii
-with Priiloader, or with BootMii that comes up by itself when the Wii is switched on, and
-make a backup in BootMii first. Then put the file in `wad` on the card and install it with a
-WAD manager. It has been tried on a Wii, and in Dolphin with the European Wii Menu 4.3.
+- **As an app:** unpack `wikirace-wii.zip` onto the SD card, so that there is
+  `apps/wikirace/boot.dol`, and start it from the Homebrew Channel
+  ([or build it](.claude/notes/workflows.md#building-the-wii-app)).
+- **As a channel in the Wii Menu:** install `wikirace-channel.wad` with a WAD manager. The
+  whole game is in it, and it needs no SD card. Installing writes to the Wii's own memory,
+  and a channel that goes wrong can keep a Wii from starting. So only do it on a Wii with
+  Priiloader, or with BootMii that comes up by itself when the Wii is switched on, and make
+  a backup in BootMii first. To update the game, install the new file, or put the newer app
+  on the SD card: the channel starts that one unless it is older than its own.
+
+The first start fits the picture to your television and asks for the server's address; both
+are in the menu afterwards. They are kept on the SD card, in `apps/wikirace`, and the
+channel keeps them in the Wii as well. In `server.txt` there the address is `address:port`,
+with the join code after a space if the server has one. The top of the screen says which
+server you are on, and its name if you gave it one with `WIKIRACE_ROOM`.
 
 | Button | |
 |---|---|
