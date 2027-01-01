@@ -233,7 +233,7 @@ checkout, in Git Bash:
   again when one of them changes.
 - `test_wii_app.py` plays races with the app's own code on a computer, against a
   real server with Wikipedia made up, and checks its memory use as it goes. Run it
-  with `python3` in the same environment. Four parts run side by side; name one to
+  with `python3` in the same environment. Five parts run side by side; name one to
   run it alone (`races`, `hunts`, `cards`, `coins`, `making`). It is held to 2 GB. The address
   sanitizer (`WII_MEMORY=1`, one part) reserves tens of gigabytes that WSL 1 really
   takes from Windows, and four at once left the PC with none. `test_wii.py` covers the server's half
@@ -245,6 +245,21 @@ checkout, in Git Bash:
   is a macro there.
 - With the Homebrew Channel open, `WIILOAD=tcp:<the Wii> wiiload boot.dol` sends
   the app over the network, with no SD card.
+
+### The channel
+
+`wii/channel` makes `build/wikirace-channel.wad`, which puts WikiRace in the Wii Menu.
+It only has to be made again when the launcher or the banner changes:
+
+    MSYS_NO_PATHCONV=1 wsl -d devkitpro -u root -- sh /mnt/d/<checkout>/wii/channel/build.sh
+    python wii/channel/make_channel.py
+    python wii/channel/check_channel.py
+
+The last two need Pillow and `libWiiPy` 0.6.0, in a venv. The check takes the file apart
+again and draws the banner into `build/`, but it knows only what we know: the real test
+is Dolphin with the Wii Menu in it (Tools, Perform Online System Update), where the
+channel has to show up, play its banner and start. Not on a Wii before that, and only on
+one with Priiloader or BootMii in boot2, which can get it back.
 
 ## Editing `ui.html`
 

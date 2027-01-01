@@ -204,7 +204,7 @@ emoji_map, emoji_set = emoji.getBestCmap(), emoji.getGlyphSet()
 paint = emoji["CPAL"].palettes[0]
 
 
-def picture(char):
+def picture(char, size=CELL):
     """Twemoji keeps each picture as flat shapes, one colour each, in a pile."""
     fig = Figure(figsize=(4, 4), dpi=CELL)
     ax = fig.add_axes((0, 0, 1, 1))
@@ -228,7 +228,7 @@ def picture(char):
     out = io.BytesIO()
     fig.savefig(out, format="png", transparent=True)
     out.seek(0)
-    return Image.open(out).convert("RGBA").resize((CELL, CELL), Image.LANCZOS)
+    return Image.open(out).convert("RGBA").resize((size, size), Image.LANCZOS)
 
 
 assert len(ART) <= ACROSS * (ART_SIZE * 2 // CELL), len(ART)
@@ -363,6 +363,7 @@ for y in range(48):
 icon.paste(picture(ART["globe"]).resize((34, 34), Image.LANCZOS), (6, 7), picture(ART["globe"]).resize((34, 34), Image.LANCZOS))
 d.text((84, 24), "WikiRace", font=ImageFont.truetype(FONTS["bold"], 20), fill="#e6edf3", anchor="mm")
 icon.save(os.path.join(HERE, "hbc", "icon.png"))
+picture(ART["globe"], 160).save(os.path.join(HERE, "channel", "globe.png"))      # for make_channel.py
 if os.path.isdir(os.path.join(HERE, "build")):
     for i, s in enumerate(sheets):
         s.image.save(os.path.join(HERE, "build", "sheet%d.png" % i))
