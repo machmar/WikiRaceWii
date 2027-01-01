@@ -261,6 +261,18 @@ is Dolphin with the Wii Menu in it (Tools, Perform Online System Update), where 
 channel has to show up, play its banner and start. Not on a Wii before that, and only on
 one with Priiloader or BootMii in boot2, which can get it back.
 
+What Start does can be tried without the Wii Menu, in a Dolphin data folder of its own so
+that nobody's saves are touched:
+
+    Dolphin.exe -u <folder> -b -e wii/channel/build/wikirace-channel.wad
+
+In `<folder>/Config/Dolphin.ini`, `WiiSDCard` and `WiiSDCardEnableFolderSync` under `[Core]`
+turn `<folder>/Load/WiiSDSync` into the SD card, so the app zip is unpacked there. With
+`DumpFrames` under `[Movie]` and `DumpFramesAsImages` under `[Settings]` in `GFX.ini`, every
+picture lands in `Dump/Frames`; one that doesn't change is saved only once. On 1 January
+2027 the game opened that way and reached the server, and the messages for a missing
+game and a missing card came up.
+
 ## Editing `ui.html`
 
 It's one file of several thousand lines, so line numbers are useless between
